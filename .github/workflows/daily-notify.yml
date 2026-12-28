@@ -5,6 +5,11 @@ on:
     # 00:00 UTC = 08:00 AM Asia/Shanghai (UTC+8)
     - cron: "0 0 * * *"
   workflow_dispatch:
+    inputs:
+      force_test:
+        description: "强制发送推送通道自检消息"
+        type: boolean
+        default: false
 
 jobs:
   notify:
@@ -28,4 +33,5 @@ jobs:
           NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          FORCE_TEST: ${{ inputs.force_test }}
         run: node scripts/notify.mjs
