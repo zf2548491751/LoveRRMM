@@ -34,7 +34,8 @@ if (!DRY_RUN && (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY || !PUSHPLUS_TOKEN)
 
 // ---------- 配置 ----------
 const PERSONAL_REMIND_DAYS = [7, 3, 1, 0]; // 生日 & 自定义纪念日
-const FESTIVAL_REMIND_DAYS = [3, 1, 0]; // 日历节日
+const FESTIVAL_REMIND_DAYS = [1, 0]; // 公历/农历节日：提前1天 + 当天
+// 关键节气：仅当天推送
 
 // 内置固定纪念日（女朋友生日，公历每年循环）
 const BUILTIN_ANNIVERSARIES = [{ title: "女朋友生日", month: 7, day: 6 }];
@@ -60,6 +61,56 @@ const LUNAR_FESTIVALS = [
   { m: 8, d: 15, name: "中秋节" },
   { m: 9, d: 9, name: "重阳节" },
 ];
+
+// 习俗 / 暖心提示（节日 + 节气统一维护；节气仅纳入这 9 个）
+const TIPS = {
+  元旦: "新年伊始，适合一起吃顿好饭、互道新年愿望。",
+  情人节: "浪漫约会日，记得准备鲜花或小惊喜，表达爱意。",
+  女神节: "专属宠爱日，送花、夸夸和甜甜的仪式感别落下。",
+  劳动节: "假期放松日，适合一起出游觅食或宅家充电。",
+  "520": "告白日，大声说一句“我爱你”，一起吃顿好吃的。",
+  儿童节: "永葆童心，一起吃甜品或挑个可爱小礼物。",
+  国庆节: "长假好时光，祝假期愉快，一起享受二人世界。",
+  平安夜: "传统习俗送苹果，祝平平安安、岁岁常欢愉。",
+  圣诞节: "互换圣诞小礼物，一起吃顿热乎乎的圣诞大餐。",
+  跨年夜: "一起倒数跨年，告别今年、迎接新一年的陪伴。",
+  除夕: "辞旧迎新，习俗是吃年夜饭、包饺子、守岁迎新年。",
+  春节: "新春大吉，习俗是吃饺子/年糕、穿新衣、拜大年。",
+  元宵节: "习俗是吃元宵/汤圆、赏花灯、猜灯谜，祝团团圆圆。",
+  端午节: "习俗是吃粽子、挂艾草、佩香囊，祝端午安康。",
+  七夕节: "中式情人节，习俗是乞巧观星，适合浪漫约会表心意。",
+  中秋节: "习俗是吃月饼、赏圆月、品桂花茶，祝花好月圆。",
+  重阳节: "习俗是登高望远、赏秋菊、吃重阳糕，天凉记得添衣。",
+  立春: "春天开始啦，习俗是“咬春”（吃春饼/春卷），万物复苏。",
+  春分: "昼夜平分、春暖花开，习俗是竖蛋、吃春菜，适合一起踏青赏花。",
+  清明: "风清景明，习俗是吃青团、踏青放风筝，感受春日气息。",
+  立夏: "夏天正式登场，习俗是吃立夏蛋、尝鲜，注意防晒补水。",
+  夏至: "白昼最长的一天，俗话说“冬至饺子夏至面”，记得吃碗清爽的凉面或过水面。",
+  立秋: "秋天到啦，习俗是“贴秋膘”吃顿肉，别忘了安排秋天的第一杯奶茶。",
+  秋分: "昼夜平分、秋意渐浓，习俗是吃秋菜、喝桂花茶，早晚注意添衣保暖。",
+  立冬: "冬天开始啦，“立冬补冬”，习俗是吃饺子或来顿热腾腾的火锅。",
+  冬至: "冬至大如年，习俗是吃饺子（或汤圆），天寒注意保暖。",
+};
+const JIEQI_WHITELIST = ["立春", "春分", "清明", "立夏", "夏至", "立秋", "秋分", "立冬", "冬至"];
+
+// 情侣风格寄语
+function wishFor(e) {
+  const personal = e.types.some((t) => t === "生日" || t === "纪念日");
+  if (e.types.includes("生日")) {
+    return e.daysLeft === 0
+      ? "🎂 生日快乐！愿你被世界温柔以待，更被我偏爱到底～"
+      : `🎁 还有 ${e.daysLeft} 天，可以提前准备礼物、订餐厅、安排小惊喜啦～`;
+  }
+  if (personal) {
+    return e.daysLeft === 0
+      ? "💕 今天是属于我们的日子，祝你们开心幸福！"
+      : `📝 还有 ${e.daysLeft} 天，记得提前准备，别让TA失望哦～`;
+  }
+  if (e.types.includes("节气")) return "🌿 节气快乐，有你的日子，四季都温暖～";
+  return e.daysLeft === 0
+    ? "💗 今天也要和你好好过，有你就是最好的节日～"
+    : "🛒 明天就是节日啦，记得提前买食材、备惊喜，把爱说出口～";
+}
 
 // ---------- 日期工具（全部显式 Asia/Shanghai） ----------
 function getShanghaiTodayParts() {
@@ -171,6 +222,7 @@ function collectEntries(today, customItems) {
   const todayNum = toDayNum(today.year, today.month, today.day);
   const map = new Map(); // key -> entry，用于去重
   const add = (name, date, daysLeft, type) => {
+    // 同名同日合并（含数据库自定义条目与日历节日重合）
     const dateStr = formatYmd(date.year, date.month, date.day);
     const key = `${name}|${dateStr}`;
     const existing = map.get(key);
@@ -178,7 +230,7 @@ function collectEntries(today, customItems) {
       if (!existing.types.includes(type)) existing.types.push(type);
       return;
     }
-    map.set(key, { name, dateStr, date, daysLeft, types: [type] });
+    map.set(key, { name, dateStr, date, daysLeft, types: [type], tip: TIPS[name] ?? null });
   };
 
   // A/B：生日 + 自定义纪念日
@@ -210,6 +262,10 @@ function collectEntries(today, customItems) {
     const date = fromDayNum(todayNum + offset);
     for (const name of festivalsOn(date)) add(name, date, offset, "节日");
   }
+
+  // D：关键节气（仅当天）
+  const jq = Solar.fromYmd(today.year, today.month, today.day).getLunar().getJieQi();
+  if (jq && JIEQI_WHITELIST.includes(jq)) add(jq, today, 0, "节气");
   return [...map.values()].sort((a, b) => a.daysLeft - b.daysLeft);
 }
 
@@ -244,9 +300,9 @@ function renderMessage(entries, today) {
     : `⏰ 节日预告：${upcoming.map((e) => `${e.name}(${e.daysLeft}天)`).join("、")}`;
 
   const line = (e) =>
-    `<li><b>${e.name}</b>（${e.dateStr}）${e.daysLeft === 0 ? "" : `· ${when(e.daysLeft)}`}${
+    `<li><b>${e.name}</b>（${e.dateStr}）· ${when(e.daysLeft)}${
       e.types.length > 1 ? ` <small>[${e.types.join("/")}]</small>` : ""
-    }</li>`;
+    }${e.tip ? `<br>🍴 习俗提醒：${e.tip}` : ""}<br>${wishFor(e)}</li>`;
 
   let html = `<h3>📅 ${formatYmd(today.year, today.month, today.day)}</h3>`;
   if (todays.length) html += `<h3>🎉 今天</h3><ul>${todays.map(line).join("")}</ul>`;
@@ -256,6 +312,7 @@ function renderMessage(entries, today) {
 
 function renderForConsole({ title, content }) {
   const text = content
+    .replace(/<br>/g, "\n    ")
     .replace(/<\/(h3|li|ul)>/g, "\n")
     .replace(/<li>/g, "  - ")
     .replace(/<[^>]+>/g, "");
