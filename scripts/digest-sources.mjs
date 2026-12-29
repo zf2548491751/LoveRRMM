@@ -14,7 +14,7 @@ export const MORNING_SOURCES = [
     categoryHint: "世界要闻",
     maxItems: 10,
     maxAgeHours: 72,
-    maxPoolItems: 7,
+    maxPoolItems: 8,
   },
   {
     id: "nytimes-zh",
@@ -24,7 +24,7 @@ export const MORNING_SOURCES = [
     categoryHint: "世界要闻",
     maxItems: 10,
     maxAgeHours: 72,
-    maxPoolItems: 7,
+    maxPoolItems: 8,
   },
   {
     id: "dw-zh",
@@ -34,7 +34,7 @@ export const MORNING_SOURCES = [
     categoryHint: "国际社会",
     maxItems: 10,
     maxAgeHours: 72,
-    maxPoolItems: 7,
+    maxPoolItems: 8,
   },
   {
     id: "tmtpost",
@@ -44,7 +44,7 @@ export const MORNING_SOURCES = [
     categoryHint: "商业趋势",
     maxItems: 10,
     maxAgeHours: 72,
-    maxPoolItems: 7,
+    maxPoolItems: 8,
   },
   {
     id: "techcrunch",
@@ -54,7 +54,7 @@ export const MORNING_SOURCES = [
     categoryHint: "科技/商业",
     maxItems: 8,
     maxAgeHours: 72,
-    maxPoolItems: 6,
+    maxPoolItems: 8,
   },
   {
     id: "sspai",
@@ -64,7 +64,7 @@ export const MORNING_SOURCES = [
     categoryHint: "科技/AI",
     maxItems: 8,
     maxAgeHours: 72,
-    maxPoolItems: 5,
+    maxPoolItems: 6,
   },
   {
     id: "theverge",
@@ -74,7 +74,7 @@ export const MORNING_SOURCES = [
     categoryHint: "科技/AI",
     maxItems: 8,
     maxAgeHours: 48,
-    maxPoolItems: 6,
+    maxPoolItems: 8,
   },
   {
     id: "hackernews",
@@ -84,7 +84,7 @@ export const MORNING_SOURCES = [
     categoryHint: "科技前沿",
     maxItems: 15,
     maxAgeHours: 72,
-    maxPoolItems: 7,
+    maxPoolItems: 9,
   },
 ];
 
@@ -98,8 +98,8 @@ export const EVENING_SOURCES = [
     categoryHint: "商业消费",
     maxItems: 25,
     maxAgeHours: 72,
-    maxPoolItems: 6,
-    maxSelected: 1,
+    maxPoolItems: 7,
+    maxSelected: 2,
   },
   {
     id: "jiemian",
@@ -109,8 +109,8 @@ export const EVENING_SOURCES = [
     categoryHint: "社会/商业",
     maxItems: 20,
     maxAgeHours: 72,
-    maxPoolItems: 6,
-    maxSelected: 1,
+    maxPoolItems: 7,
+    maxSelected: 2,
   },
   {
     id: "ithome",
@@ -120,7 +120,7 @@ export const EVENING_SOURCES = [
     categoryHint: "AI/数码",
     maxItems: 25,
     maxAgeHours: 48,
-    maxPoolItems: 5,
+    maxPoolItems: 6,
     maxSelected: 1,
   },
   {
@@ -164,7 +164,7 @@ export const EVENING_SOURCES = [
     categoryHint: "商业消费",
     maxItems: 20,
     maxAgeHours: 72,
-    maxPoolItems: 5,
+    maxPoolItems: 6,
     maxSelected: 1,
   },
   {
@@ -175,7 +175,7 @@ export const EVENING_SOURCES = [
     categoryHint: "商业/AI",
     maxItems: 12,
     maxAgeHours: 96,
-    maxPoolItems: 4,
+    maxPoolItems: 5,
     maxSelected: 1,
   },
   {
@@ -186,7 +186,7 @@ export const EVENING_SOURCES = [
     categoryHint: "文化流行",
     maxItems: 12,
     maxAgeHours: 96,
-    maxPoolItems: 4,
+    maxPoolItems: 5,
     maxSelected: 1,
   },
   {
@@ -208,7 +208,7 @@ export const EVENING_SOURCES = [
     categoryHint: "轻奇闻/流行",
     maxItems: 25,
     maxAgeHours: 72,
-    maxPoolItems: 5,
+    maxPoolItems: 6,
     maxSelected: 1,
   },
 

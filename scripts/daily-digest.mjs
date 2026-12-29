@@ -105,9 +105,9 @@ const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat";
 
 const FETCH_TIMEOUT_MS = 8000;
 const MAX_SUMMARY_LEN = 360; // 保留更完整的开头时间线索（不抓正文页面）
-const MAX_CANDIDATES = 50;
+const MAX_CANDIDATES = 60;
 const MIN_CANDIDATES = 5;
-const TARGET_EVENING_MIN = 6;
+const TARGET_EVENING_MIN = 10;
 const RELAXED_MAX_AGE_HOURS = 168;
 const DEFAULT_UA =
   "Mozilla/5.0 (compatible; CoupleSpaceDigest/1.0; +https://github.com/zf2548491751/LoveRRMM)";
@@ -598,7 +598,7 @@ async function fetchAllSources(sources, slot, overrideMaxAgeHours = undefined) {
 }
 
 // ---------- 第一层去重 + 单源均衡采样 ----------
-async function loadRecentHistory(supabase, shanghaiNow) {
+async function loadRecentHistory(supabase, shanghaiNow, currentSlot) {
   if (!supabase) {
     console.warn("[Warn] 未配置 Supabase，去重历史降级为空数组");
     return {
@@ -626,8 +626,15 @@ async function loadRecentHistory(supabase, shanghaiNow) {
     const todayMorningTopics = [];
 
     for (const row of data ?? []) {
-      if (row.url_hash) recentUrlHashes.add(row.url_hash);
       const createdSh = formatShanghaiDateTime(row.created_at);
+      const isTodaySameSlot =
+        FORCE &&
+        row.slot === currentSlot &&
+        createdSh.full.startsWith(shanghaiNow.dateStr);
+      // --force 强制重跑时忽略当日同场次已推记录，避免把当天最好的新闻全过滤掉
+      if (isTodaySameSlot) continue;
+
+      if (row.url_hash) recentUrlHashes.add(row.url_hash);
       if (
         Number.isFinite(createdSh.ts) &&
         createdSh.ts >= threeDaysAgoMs
@@ -774,7 +781,7 @@ function buildPrompt(
     : `你是一份懂商业、懂城市生活、擅长抓现实反差的晚刊主编，专门挑选“能当饭桌谈资”的新闻。\n请严格输出合法的 JSON 对象，不要包含 Markdown 代码块或任何额外文字。`;
 
   const slotRules = isMorning
-    ? `1. 挑选 5-6 条最有价值的资讯，覆盖：世界要闻、科技/AI 前沿、商业趋势，帮读者了解今天全球在发生什么。
+    ? `1. 挑选 **9-10 条**最有价值的资讯，建议配比：世界要闻 3 条、科技/AI 前沿 3 条、商业趋势 3-4 条，帮读者全面了解今天全球在发生什么。
 2. 剔除标题党、纯娱乐八卦、软文广告与无信息密度的情绪文。
 3. 每条底部的 \`why_it_matters\`（展示为“👀 一句看点”）：写 1 句口语化、有信息密度或轻微锐评的话，不要说教，严禁出现“人类智识”“数字时代的长情”“反思我们如何定义”“关乎生态与农业”“鲜活样本”“重新定义XX的价值”等 AI 升华套话。
 4. 结尾模块（**已移除「今日一词」**，严禁输出教科书式名词解释）：在以下两种形式中**二选一**：
@@ -782,15 +789,15 @@ function buildPrompt(
    - 否则：\`closing_type: "number"\`，\`closing_title: "📊 一个数字"\`，\`closing_note\` 抓取当天最反常识的一组数字做对比解读，严格控制在 80 字以内。`
     : `1. **选题标准**：优先选“有现实反差、有具体数字、和钱包/工作/城市生活/大厂热点有关、能当饭桌谈资”的新闻。
 2. **硬性排除**：纯学术论文/冷门科普（如基因改造、昆虫、天文冷知识）、纯数学难题、抽象哲学文化评论、小众开源/怀旧工具、程序员圈自嗨、宏观地缘/关税/央行利率硬时政、公关通稿/导购打折/猜词攻略/播客预告/大盘涨跌播报。
-3. **6 条栏目定位配比参考**：
-   - 2 条 商业消费 / 行业洗牌
-   - 2 条 社会城市观察
-   - 1 条 大众可感知的 AI / 数码热点
-   - 1 条 轻奇闻或文化流行
+3. **目标挑选 9-10 条，栏目定位配比参考**：
+   - 3 条 商业消费 / 行业洗牌
+   - 3 条 社会城市观察
+   - 2 条 大众可感知的 AI / 数码热点
+   - 1-2 条 轻奇闻或文化流行
 4. **单源配额**：Solidot 最多入选 1 条（且只允许商业消费、大公司动态、社会趋势）；${
         relaxedQuota
           ? "当前已触发兜底放宽，非 Solidot 高质量商业/社会源最多可入选 2 条。"
-          : "常规模式下**每个信源最多入选 1 条**。"
+          : "常规模式下**优先每个信源最多 1 条**；仅高质量商业/社会源（虎嗅、界面新闻）在确有好稿时可放宽至 2 条。"
       }
 5. **一句看点（\`why_it_matters\`）**：1 句话，口语化、有信息密度或轻微锐评，不要说教。严禁 AI 升华套话（如“人类智识”“数字时代的长情”“反思我们如何定义”“关乎生态与农业”“鲜活样本”“重新定义XX的价值”等）。
 6. **今晚聊天引子（\`closing_note\`）**：
@@ -867,10 +874,14 @@ function validateAndHydrate(parsed, candidates, slot, relaxedQuota) {
     const origin = candidateMap.get(cid);
     if (!origin) continue;
 
-    // 晚刊代码层强制单源配额：Solidot 永远 ≤1；常规模式所有源 ≤1；兜底放宽时非 Solidot 允许 ≤2
+    // 晚刊代码层强制单源配额：Solidot 永远 ≤1；常规模式 huxiu/jiemian 允许 ≤2（其他 ≤1）；兜底放宽时非 Solidot 允许 ≤2
     if (slot === "evening") {
       const cap =
-        origin.sourceId === "solidot" ? 1 : relaxedQuota ? 2 : 1;
+        origin.sourceId === "solidot"
+          ? 1
+          : relaxedQuota
+            ? 2
+            : (origin.maxSelected ?? 1);
       const used = sourceCount.get(origin.sourceId) ?? 0;
       if (used >= cap) continue;
       sourceCount.set(origin.sourceId, used + 1);
@@ -905,7 +916,7 @@ function validateAndHydrate(parsed, candidates, slot, relaxedQuota) {
     });
   }
 
-  if (hydratedItems.length < 3) {
+  if (hydratedItems.length < 4) {
     throw new Error(`有效回填条目过少（仅 ${hydratedItems.length} 条）`);
   }
 
@@ -928,12 +939,14 @@ function validateAndHydrate(parsed, candidates, slot, relaxedQuota) {
 
   return {
     headline: cleanText(parsed.headline || "今日精选简报", 60),
-    items: hydratedItems.slice(0, 6),
+    items: hydratedItems.slice(0, 10),
     closing_type: closingType,
     closing_title: closingTitle,
     closing_note: closingNote,
   };
 }
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function callDeepSeekEditor(
   slot,
@@ -956,7 +969,7 @@ async function callDeepSeekEditor(
   );
 
   let lastErr;
-  for (let attempt = 1; attempt <= 2; attempt++) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
     try {
       const res = await fetch("https://api.deepseek.com/chat/completions", {
         method: "POST",
@@ -972,8 +985,9 @@ async function callDeepSeekEditor(
           ],
           response_format: { type: "json_object" },
           temperature: 0.4,
+          max_tokens: 4500,
         }),
-        signal: AbortSignal.timeout(60000),
+        signal: AbortSignal.timeout(90000),
       });
 
       const rawText = await res.text();
@@ -981,8 +995,13 @@ async function callDeepSeekEditor(
         throw new Error(`DeepSeek HTTP ${res.status}: ${rawText.slice(0, 200)}`);
       }
       const data = JSON.parse(rawText);
-      const content = data?.choices?.[0]?.message?.content;
-      if (!content) throw new Error("DeepSeek 响应内容为空");
+      const choice = data?.choices?.[0];
+      const content = choice?.message?.content;
+      if (!content || !content.trim()) {
+        throw new Error(
+          `DeepSeek 响应内容为空 (finish_reason=${choice?.finish_reason ?? "unknown"}, snippet=${rawText.slice(0, 180)})`
+        );
+      }
       const parsed = JSON.parse(
         content.replace(/^```json\s*/i, "").replace(/```$/i, "").trim()
       );
@@ -990,8 +1009,11 @@ async function callDeepSeekEditor(
     } catch (err) {
       lastErr = err;
       console.warn(
-        `[Warn] DeepSeek 主编筛选第 ${attempt} 次失败: ${err.message}`
+        `[Warn] DeepSeek 主编筛选第 ${attempt}/3 次失败: ${err.message}`
       );
+      if (attempt < 3) {
+        await sleep(attempt * 3000);
+      }
     }
   }
   throw lastErr;
@@ -1020,7 +1042,7 @@ function renderDigestHtml(digest, slot, shanghaiNow) {
       <div style="background:#ffffff;border:1px solid #f5e6d8;border-radius:12px;padding:14px 16px;margin-bottom:12px;">
         <div style="margin-bottom:6px;">
           <span style="display:inline-block;background:#ffe4e6;color:#f43f5e;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;">${escapeHtml(item.category)}</span>
-          <span style="font-size:11px;color:#a8a29e;margin-left:6px;">0${idx + 1} · ${escapeHtml(item.source_name)}</span>
+          <span style="font-size:11px;color:#a8a29e;margin-left:6px;">${String(idx + 1).padStart(2, "0")} · ${escapeHtml(item.source_name)}</span>
         </div>
         <div style="font-size:15px;font-weight:700;color:#292524;line-height:1.45;margin-bottom:4px;">${escapeHtml(item.title)}</div>
         <div style="font-size:11px;color:#a8a29e;line-height:1.4;margin-bottom:8px;">${escapeHtml(formatTimeTag(item))}</div>
@@ -1099,17 +1121,33 @@ async function sendPushPlus({ title, content }) {
   if (DIGEST_PUSHPLUS_TOPIC) {
     payload.topic = DIGEST_PUSHPLUS_TOPIC;
   }
-  const res = await fetch("https://www.pushplus.plus/send", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(15000),
-  });
-  const data = await res.json();
-  if (!res.ok || data.code !== 200) {
-    throw new Error(`PushPlus API error: ${JSON.stringify(data)}`);
+
+  let lastErr;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const res = await fetch("https://www.pushplus.plus/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(25000),
+      });
+      const data = await res.json();
+      if (!res.ok || data.code !== 200) {
+        throw new Error(`PushPlus API error: ${JSON.stringify(data)}`);
+      }
+      return data;
+    } catch (err) {
+      lastErr = err;
+      const causeMsg = err?.cause?.code || err?.cause?.message || "";
+      console.warn(
+        `[Warn] PushPlus 推送第 ${attempt}/3 次失败: ${err.message}${causeMsg ? ` (${causeMsg})` : ""}`
+      );
+      if (attempt < 3) {
+        await sleep(attempt * 2000);
+      }
+    }
   }
-  return data;
+  throw lastErr;
 }
 
 // ---------- fetch-only 诊断报告 ----------
@@ -1207,7 +1245,7 @@ async function main() {
   // 第一层去重历史
   const { recentUrlHashes, recentTopics, todayMorningTopics } = FETCH_ONLY
     ? { recentUrlHashes: new Set(), recentTopics: [], todayMorningTopics: [] }
-    : await loadRecentHistory(supabase, shanghaiNow);
+    : await loadRecentHistory(supabase, shanghaiNow, slot);
 
   let candidates = dedupeAndSample(allItems, recentUrlHashes, [
     ...recentTopics,
