@@ -1,0 +1,56 @@
+name: Daily Anti-Bubble Digest
+
+on:
+  schedule:
+    # 00:30 UTC = 08:30 Asia/Shanghai (早刊)
+    - cron: "30 0 * * *"
+    # 12:30 UTC = 20:30 Asia/Shanghai (晚刊)
+    - cron: "30 12 * * *"
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "选择期数（auto 按北京时间判定）"
+        type: choice
+        options:
+          - auto
+          - morning
+          - evening
+        default: auto
+      dry_run:
+        description: "仅演练输出预览，不推送不落库"
+        type: boolean
+        default: false
+      force:
+        description: "忽略今日幂等锁，强制重跑"
+        type: boolean
+        default: false
+
+jobs:
+  digest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run daily anti-bubble digest script
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.NEXT_PUBLIC_SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          PUSHPLUS_TOKEN: ${{ secrets.PUSHPLUS_TOKEN }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          DEEPSEEK_MODEL: ${{ secrets.DEEPSEEK_MODEL }}
+          DIGEST_PUSHPLUS_TOPIC: ${{ secrets.DIGEST_PUSHPLUS_TOPIC }}
+          DIGEST_SLOT: ${{ inputs.slot || 'auto' }}
+          DIGEST_DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          DIGEST_FORCE: ${{ inputs.force || 'false' }}
+        run: node scripts/daily-digest.mjs

@@ -45,9 +45,12 @@
 .
 ├── .github/
 │   └── workflows/
-│       └── daily-notify.yml        # 每日微信纪念日提醒工作流
+│       ├── daily-notify.yml        # 每日微信纪念日提醒工作流
+│       └── daily-digest.yml        # 早晚双刊每日反茧房资讯推送工作流
 ├── scripts/
-│   └── notify.mjs                  # 独立 ESM 提醒脚本（Supabase + PushPlus）
+│   ├── notify.mjs                  # 独立 ESM 纪念日提醒脚本（Supabase + PushPlus）
+│   ├── digest-sources.mjs          # 早/晚刊资讯源池配置（RSS / HN / Wiki）
+│   └── daily-digest.mjs            # 早晚双刊抓取、双层去重、DeepSeek 筛选与推送脚本
 ├── supabase/
 │   └── schema.sql                  # 5 张业务表、RLS 策略与 media 存储桶建表 SQL
 ├── src/
@@ -98,7 +101,10 @@
 | `src/components/ImageLightbox.tsx` | 通用图片全屏预览组件，支持 `Esc` / `ArrowLeft` / `ArrowRight` 快捷键 |
 | `supabase/schema.sql` | 数据库唯一权威 Schema（5 张表 + RLS + Storage 桶与策略） |
 | `scripts/notify.mjs` | GitHub Actions 调用的微信提醒脚本，独立实现与前端一致的公历/农历倒计时逻辑 |
-| `.github/workflows/daily-notify.yml` | 定时任务（`cron: "0 0 * * *"`，即北京时间 08:00）与手动触发配置 |
+| `scripts/digest-sources.mjs` | 早/晚双刊反茧房资讯源池配置（`MORNING_SOURCES` / `EVENING_SOURCES`） |
+| `scripts/daily-digest.mjs` | 早晚双刊主脚本：并行抓取、URL/语义双层去重、DeepSeek 主编筛选、HTML 渲染与推送落库 |
+| `.github/workflows/daily-notify.yml` | 纪念日定时任务（`cron: "0 0 * * *"`，即北京时间 08:00）与手动触发配置 |
+| `.github/workflows/daily-digest.yml` | 早晚双刊定时任务（`cron: "30 0 * * *"` / `"30 12 * * *"`，即北京时间 08:30 / 20:30）与手动触发配置 |
 
 ---
 
@@ -160,12 +166,37 @@
    - `is_public` (`boolean`, default `true`)
    - `created_at` (`timestamptz`)
 
+6. **`digest_runs`（每日反茧房双刊推送记录）**
+   - `id` (`uuid`, PK)
+   - `digest_date` (`date`, NOT NULL)：北京时间 `YYYY-MM-DD`
+   - `slot` (`text`, NOT NULL, check `in ('morning', 'evening')`)：期数
+   - `headline` (`text`)：当期总标题
+   - `closing_note` (`text`)：收尾寄语（「今日一词」/「今晚聊天引子」）
+   - `raw_payload` (`jsonb`, NOT NULL)：完整结构化简报 JSON
+   - `created_at` (`timestamptz`)
+   - 唯一约束：`unique (digest_date, slot)`（用于每日每场幂等锁）
+
+7. **`digest_items`（已推送资讯明细，用于双层去重）**
+   - `id` (`uuid`, PK)
+   - `run_id` (`uuid`, NOT NULL, FK → `digest_runs.id` `on delete cascade`)
+   - `slot` (`text`, NOT NULL, check `in ('morning', 'evening')`)
+   - `category` (`text`, NOT NULL)：板块标签
+   - `title` (`text`, NOT NULL)
+   - `url` (`text`, NOT NULL)
+   - `url_hash` (`text`, NOT NULL)：标准化 URL 的 SHA-256 哈希
+   - `topic_tag` (`text`)：短话题标签（用于近 3 天语义去重）
+   - `source_name` (`text`)
+   - `summary` (`text`)
+   - `why_it_matters` (`text`)
+   - `created_at` (`timestamptz`)
+   - 索引：`digest_items_created_at_idx (created_at desc)`、`digest_items_url_hash_idx (url_hash)`
+
 ### 3.2 权限边界（RLS & Storage Policies）
 - **无后端 API Route / Middleware 拦截**：数据读写权限完全由 Supabase PostgreSQL **Row Level Security (RLS)** 强制保证（定义于 `supabase/schema.sql` 第 66–92 行），前端 UI 根据 `useAuth().user` 控制新增/编辑/删除按钮显隐。
 - **数据表读权限**：5 张表均启用 RLS，未登录访客仅可读取 `is_public = true` 的记录；已登录用户（`auth.role() = 'authenticated'`）可读全部记录。
 - **数据表写权限**：5 张表的 `INSERT / UPDATE / DELETE` 均仅允许 `auth.role() = 'authenticated'`。
 - **Storage (`media` 桶) 权限**：公开读（`select`），仅已登录用户可上传（`insert`）和删除（`delete`）。
-- **定时脚本权限**：`scripts/notify.mjs` 使用 `SUPABASE_SERVICE_ROLE_KEY` 绕过 RLS 读取全部纪念日（含私密纪念日）。
+- **定时脚本权限**：`scripts/notify.mjs` 与 `scripts/daily-digest.mjs` 使用 `SUPABASE_SERVICE_ROLE_KEY` 绕过 RLS。`digest_runs` 与 `digest_items` 两张表仅允许已登录用户（`auth.role() = 'authenticated'`）读写，不对未登录访客开放。
 
 ---
 
@@ -181,7 +212,10 @@
 | `NEXT_PUBLIC_SITE_TITLE` | 选填 | 推荐 | 不需要 | 站点标题（导航栏 Logo、页面 `<title>`、页脚，默认 `"Our Space"`） |
 | `NEXT_PUBLIC_COUPLE_START_DATE` | 选填 | 推荐 | 不需要 | 在一起的起始日期，格式 `YYYY-MM-DD`（默认 `"2024-01-01"`） |
 | `NEXT_PUBLIC_NETEASE_PLAYLIST_ID` | 选填 | 推荐 | 不需要 | 网易云音乐公开歌单纯数字 ID；为空时自动隐藏播放器 |
-| `PUSHPLUS_TOKEN` | 选填（仅本地测脚本） | **不要配置** | 必填 | PushPlus 微信推送接口 Token，仅用于 `scripts/notify.mjs` |
+| `PUSHPLUS_TOKEN` | 选填（仅本地测脚本） | **不要配置** | 必填 | PushPlus 微信推送接口 Token，仅用于 `scripts/notify.mjs` 与 `scripts/daily-digest.mjs` |
+| `DEEPSEEK_API_KEY` | 选填（仅本地测脚本） | **不要配置** | 必填 | DeepSeek API 密钥，仅用于 `scripts/daily-digest.mjs` 主编筛选 |
+| `DEEPSEEK_MODEL` | 选填 | **不要配置** | 选填 | DeepSeek 模型名（默认 `deepseek-chat`） |
+| `DIGEST_PUSHPLUS_TOPIC` | 选填 | **不要配置** | 选填 | PushPlus 群组编码（可选，留空仅发给 Token 本人） |
 
 ---
 
@@ -247,7 +281,14 @@ git push origin main
 - **方式 A（推荐，GitHub Actions）**：进入 GitHub 仓库 **Actions → Daily Anniversary WeChat Notification → Run workflow** 手动触发，可在日志中查看每条纪念日的 `daysLeft` 判定与推送状态。
 - **方式 B（本地运行，需 Node.js 22+）**：确保环境变量 `NEXT_PUBLIC_SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`、`PUSHPLUS_TOKEN` 已注入当前终端，执行：
   ```bash
+  # 纪念日提醒
   npm run notify
+
+  # 早晚双刊反茧房资讯推送
+  npm run digest
+  npm run digest:dry
+  node scripts/daily-digest.mjs --slot=morning --fetch-only
+  node scripts/daily-digest.mjs --slot=evening --fetch-only
   ```
 
 ---
