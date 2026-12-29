@@ -41,3 +41,4 @@ next-env.d.ts
 
 # digest preview
 tmp-digest-preview.html
+scripts/_backup_before_refactor/

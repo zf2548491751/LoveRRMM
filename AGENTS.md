@@ -2,6 +2,7 @@
 
 > 本文档面向后续接手维护本项目的 AI 工程师与开发者，严格基于仓库当前真实代码与配置编写。
 > **安全约定**：本文档不包含任何真实密钥、Token、项目 ID 或个人隐私；所有敏感配置均通过环境变量管理。
+> **自动同步约定**：后续任何 AI 或开发者对本仓库进行代码、信源、Prompt、数据库 Schema、环境变量、依赖或工作流改动时，必须在提交前自动同步更新本文件 `AGENTS.md`，确保文档始终与真实代码保持一致。
 
 ---
 
@@ -16,7 +17,8 @@
 - **独立相册 (`/gallery`)**：响应式瀑布流（CSS `columns`），点击进入全屏灯箱支持左右切换与键盘快捷键；登录后可上传照片（附配文与拍摄日期）及删除。
 - **鉴权登录 (`/login`)**：基于 Supabase Email/Password 登录；公开注册在 Supabase 控制台关闭，仅限预创建账号登录。
 - **全局悬浮音乐播放器**：挂载于根布局 `RootLayout`，通过 APlayer + MetingJS 绑定网易云公开歌单，跨路由切换不中断。
-- **微信纪念日定时提醒**：独立 Node.js 脚本由 GitHub Actions 每日定时触发，按农历/公历倒计时匹配提醒天数并通过 PushPlus 推送。
+- **微信纪念日定时提醒**：独立 Node.js 脚本 `scripts/notify.mjs` 由 GitHub Actions 每日北京时间 `08:00` 定时触发，整合 4 类推送源（Supabase 自定义纪念日 + 内置女朋友生日 7/6 + 19 个公历/农历重要节日含习俗 + 9 个关键节气），按分级提前规则去重合并后通过 PushPlus 推送。
+- **早晚双刊每日反茧房资讯推送**：独立 Node.js 脚本 `scripts/daily-digest.mjs` 由 GitHub Actions 每日北京时间 `08:30`（早刊）/ `20:30`（晚刊）触发，并行抓取 RSS / Hacker News 源池、噪声过滤、Supabase 双层去重、DeepSeek 主编筛选与事件时间提取，排版后通过 PushPlus 推送并落库。
 
 ### 1.2 技术栈与主要依赖版本（摘自 `package.json`）
 | 类别 | 技术 / 包名 | 版本范围 |
@@ -28,13 +30,16 @@
 | BaaS / 数据库 | `@supabase/supabase-js` / `@supabase/ssr` | `^2.49.1` / `^0.5.2` |
 | 客户端图片压缩 | `browser-image-compression` | `^2.0.2` |
 | 日期与农历 | `date-fns` / `lunar-javascript` | `^4.1.0` / `^1.6.13` |
+| RSS 解析 | `rss-parser` | `^3.13.0` |
 | 音乐播放器 | APlayer `1.10.1` + MetingJS `2.0.1` | jsDelivr CDN 动态加载 |
 
 ### 1.3 托管与云服务拓扑
 - **前端托管**：Vercel（关联 GitHub `main` 分支，推送代码自动触发构建与部署）。
 - **数据库与鉴权**：Supabase（PostgreSQL + Email/Password Auth + Row Level Security）。前端全部页面目前均为 Client Component，直接通过浏览器端 Supabase Client 访问 PostgREST 与 Auth。
 - **图床 / 对象存储**：Supabase Storage（公开桶 `media`），图片先在浏览器端压缩为 WebP 后直传，数据库仅保存 Public URL。
-- **定时提醒**：GitHub Actions（Node.js 22）定时运行 `scripts/notify.mjs`，使用服务端密钥读取 `anniversaries` 表，命中提醒条件后向 PushPlus HTTP API (`https://www.pushplus.plus/send`) 发送 POST 请求推送微信通知。
+- **定时提醒与双刊推送**：GitHub Actions（均锁定 Node.js 22）分别运行两个独立工作流：
+  - `Daily Anniversary WeChat Notification`（`scripts/notify.mjs`）：北京时间 `08:00` 读取 `anniversaries` 表并结合内置生日/节日/节气推送 PushPlus。
+  - `Daily Anti-Bubble Digest`（`scripts/daily-digest.mjs`）：北京时间 `08:30` / `20:30` 抓取 RSS/HN 源池，结合 Supabase 双层去重与 DeepSeek API（`https://api.deepseek.com/chat/completions`）筛选排版后推送 PushPlus 并落库。
 
 ---
 
@@ -49,10 +54,10 @@
 │       └── daily-digest.yml        # 早晚双刊每日反茧房资讯推送工作流
 ├── scripts/
 │   ├── notify.mjs                  # 独立 ESM 纪念日提醒脚本（Supabase + PushPlus）
-│   ├── digest-sources.mjs          # 早/晚刊资讯源池配置（RSS / HN / Wiki）
-│   └── daily-digest.mjs            # 早晚双刊抓取、双层去重、DeepSeek 筛选与推送脚本
+│   ├── digest-sources.mjs          # 早/晚刊资讯源池配置（RSS / HN，早8源/晚11源）
+│   └── daily-digest.mjs            # 早晚双刊抓取、噪声过滤、双层去重、DeepSeek 筛选与推送脚本
 ├── supabase/
-│   └── schema.sql                  # 5 张业务表、RLS 策略与 media 存储桶建表 SQL
+│   └── schema.sql                  # 7 张业务表、RLS 策略与 media 存储桶建表 SQL
 ├── src/
 │   ├── app/
 │   │   ├── globals.css             # Tailwind 指令、全局背景渐变与毛玻璃样式类
@@ -99,7 +104,7 @@
 | `src/lib/date-utils.ts` | `getDaysTogether()`、`getNextAnniversaryCountdown()`、`formatLunarLabel()`（按 `Asia/Shanghai` 时区计算） |
 | `src/components/MusicPlayer.tsx` | 动态加载 APlayer CSS/JS 与 MetingJS，挂载 `<meting-js>` 自定义元素 |
 | `src/components/ImageLightbox.tsx` | 通用图片全屏预览组件，支持 `Esc` / `ArrowLeft` / `ArrowRight` 快捷键 |
-| `supabase/schema.sql` | 数据库唯一权威 Schema（5 张表 + RLS + Storage 桶与策略） |
+| `supabase/schema.sql` | 数据库唯一权威 Schema（7 张表 + RLS + Storage 桶与策略） |
 | `scripts/notify.mjs` | GitHub Actions 调用的微信提醒脚本，独立实现与前端一致的公历/农历倒计时逻辑 |
 | `scripts/digest-sources.mjs` | 早/晚双刊反茧房资讯源池配置（`MORNING_SOURCES` / `EVENING_SOURCES`） |
 | `scripts/daily-digest.mjs` | 早晚双刊主脚本：并行抓取、URL/语义双层去重、DeepSeek 主编筛选、HTML 渲染与推送落库 |
@@ -171,8 +176,8 @@
    - `digest_date` (`date`, NOT NULL)：北京时间 `YYYY-MM-DD`
    - `slot` (`text`, NOT NULL, check `in ('morning', 'evening')`)：期数
    - `headline` (`text`)：当期总标题
-   - `closing_note` (`text`)：收尾寄语（「今日一词」/「今晚聊天引子」）
-   - `raw_payload` (`jsonb`, NOT NULL)：完整结构化简报 JSON
+   - `closing_note` (`text`)：收尾模块（早刊「🔗 隐藏连线」/「📊 一个数字」；晚刊「今晚聊天引子」）
+   - `raw_payload` (`jsonb`, NOT NULL)：完整结构化简报 JSON（内含每条资讯的独立时间字段 `event_time`、`event_time_type`、`published_at` 及收尾字段 `closing_type` / `closing_title`）
    - `created_at` (`timestamptz`)
    - 唯一约束：`unique (digest_date, slot)`（用于每日每场幂等锁）
 
@@ -187,7 +192,7 @@
    - `topic_tag` (`text`)：短话题标签（用于近 3 天语义去重）
    - `source_name` (`text`)
    - `summary` (`text`)
-   - `why_it_matters` (`text`)
+   - `why_it_matters` (`text`)：数据库列名为历史兼容字段，当前内容为「👀 一句看点」
    - `created_at` (`timestamptz`)
    - 索引：`digest_items_created_at_idx (created_at desc)`、`digest_items_url_hash_idx (url_hash)`
 
@@ -208,7 +213,7 @@
 | --- | :---: | :---: | :---: | --- |
 | `NEXT_PUBLIC_SUPABASE_URL` | 必填 | 必填 | 必填 | Supabase 项目根地址（**不要**带 `/rest/v1/` 后缀） |
 | `NEXT_PUBLIC_SUPABASE_ANON_KEY` | 必填 | 必填 | 不需要 | Supabase 前端公开密钥（兼容传统 `anon` JWT 或新版 `sb_publishable_*`） |
-| `SUPABASE_SERVICE_ROLE_KEY` | 选填（仅本地测脚本） | **不要配置** | 必填 | Supabase 服务端高权限密钥（兼容 `service_role` 或新版 `sb_secret_*`），仅用于 `scripts/notify.mjs` |
+| `SUPABASE_SERVICE_ROLE_KEY` | 选填（仅本地测脚本） | **不要配置** | 必填 | Supabase 服务端高权限密钥（兼容 `service_role` 或新版 `sb_secret_*`），仅用于 `scripts/notify.mjs` 与 `scripts/daily-digest.mjs` |
 | `NEXT_PUBLIC_SITE_TITLE` | 选填 | 推荐 | 不需要 | 站点标题（导航栏 Logo、页面 `<title>`、页脚，默认 `"Our Space"`） |
 | `NEXT_PUBLIC_COUPLE_START_DATE` | 选填 | 推荐 | 不需要 | 在一起的起始日期，格式 `YYYY-MM-DD`（默认 `"2024-01-01"`） |
 | `NEXT_PUBLIC_NETEASE_PLAYLIST_ID` | 选填 | 推荐 | 不需要 | 网易云音乐公开歌单纯数字 ID；为空时自动隐藏播放器 |
@@ -235,7 +240,9 @@
   - `repeat_yearly = false`：直接计算距 `target_date` 的天数差（可为负数表示已过去）。
   - `repeat_yearly = true && is_lunar = false`：按公历月日取今年或明年最近一次日期，闰年 2 月 29 日在平年自动回退至 2 月 28 日。
   - `repeat_yearly = true && is_lunar = true`：先用 `Solar.fromYmd(...).getLunar().getYear()` 获取当前农历年，再用 `Lunar.fromYmd(lunarYear, lunarMonth, lunarDay).getSolar()` 换算公历；若当年已过则推算 `lunarYear + 1`；若遇小月无 30 日则自动向下回退至有效日期。
-- **微信提醒触发**：`scripts/notify.mjs` 遍历全部纪念日，当 `remind_days_before` 数组包含当前 `daysLeft` 时向 PushPlus 发送 HTML 模板消息。
+- **微信提醒触发（`scripts/notify.mjs`）**：整合 4 类推送源——① 数据库 `anniversaries` 自定义纪念日（公历/农历循环）、② 内置固定纪念日（女朋友生日，公历 7 月 6 日，与数据库同日生日自动去重）、③ 19 个公历/农历重要节日白名单（附习俗提醒与寄语，含除夕）、④ 9 个关键换季节气（立春/春分/清明/立夏/夏至/立秋/秋分/立冬/冬至，由 `getJieQi()` 识别）。
+  - **分级提前提醒**：生日/自定义纪念日提前 `7, 3, 1, 0` 天；公历/农历节日提前 `1, 0` 天；9 个节气仅当天（`0`）。
+  - **去重合并与调试**：同日多条命中按“名称+日期”去重并合并为单条分层消息；支持 `--date=YYYY-MM-DD`、`--dry-run`、`--force-test`。
 
 ### 5.3 音乐播放器配置与换歌方法
 - 组件位置：`src/components/MusicPlayer.tsx`（在 `src/app/layout.tsx` 中全局挂载）。
@@ -248,6 +255,25 @@
 - **核心样式定义位置**：
   - `tailwind.config.ts`：扩展了 `cream` 色板（`50/100/200`）与中文优先系统字体栈。
   - `src/app/globals.css`：定义全局背景渐变及 `.glass-card`、`.glass-nav` 两个复用毛玻璃类。
+
+### 5.5 早晚双刊每日反茧房资讯推送规则
+- **脚本与配置**：信源位于 `scripts/digest-sources.mjs`，主流程位于 `scripts/daily-digest.mjs`。
+- **早刊源池（8 源，看世界 & 拓视野）**：BBC 中文、纽约时报中文网、德国之声中文网、钛媒体、TechCrunch、少数派、The Verge、Hacker News Top Stories JSON API。
+- **晚刊源池（11 源，商业消费 / 城市社会 / 饭桌谈资）**：虎嗅、界面新闻、IT之家、爱范儿、机核 GCORES、Solidot 奇客、CNBC Business、Wired Business、Wired Culture、NPR Culture/Pop、Mashable。
+  - 已停用并移除：阮一峰的网络日志、Aeon、小众软件、Quanta Magazine、维基百科·历史上的今天。
+  - 注释预留海外候选源（待 GitHub Actions 海外网络按需启用）：Rest of World、The Guardian Life&Style、The Guardian Society。
+- **代码层噪声黑名单与配额控制**：
+  - 对晚刊按源拦截猜词攻略/导购打折/国补券广告/固件更新日志/小众配件/跑分爆料/纯大盘涨跌与股价异动/播客与电台预告/商城促销/影游 PV/纯科研实验/纯数学难题/开源工具内核/公关通稿与纯 B2B 软文/硬宏观地缘关税利率。
+  - 单源均衡截断（`maxPoolItems`）轮询采样最多 50 条进候选池。
+  - 晚刊常规模式下**每个信源最多入选 1 条**；`solidot` 即使触发兜底放宽也严格限制 ≤1 条。
+  - 晚刊候选不足 6 条时两级兜底：① 放宽时间窗口至 168h（仍守噪声黑名单）；② 复用 `EVENING_FALLBACK_SOURCE_IDS` 中的高关注商业/社会源并避开当天早刊已推条目。
+- **双层去重与早晚错位**：第一层用规范化 URL 的 SHA-256 `url_hash`（7 天）与规范化标题（3 天 + 今日早刊）硬去重；第二层将近 3 天 `title + topic_tag` 与今日早刊条目注入 DeepSeek Prompt 做语义去重。
+- **独立时间字段与 `Asia/Shanghai` 转换**：所有原始 RSS 发布时间（含原时区）统一转为北京时间 `YYYY-MM-DD HH:mm`（`published_at` / `published_at_short`）；模型输出独立字段 `event_time` 与 `event_time_type`（`exact` / `period` / `unknown`），严禁编造或把发稿时间冒充为发生时间；早刊对发布超 48h 的旧闻附加降权/提示。**注**：当前抓取层仅读取 RSS 摘要（截断至 360 字以保留开头时间线索），未额外抓取原文网页正文。
+- **文风与结尾模块**：
+  - 每条底部统一渲染 `👀 一句看点`（口语化、有信息密度或轻微锐评，禁用 AI 升华套话；数据库列名仍复用历史兼容字段 `why_it_matters`）。
+  - 早刊结尾：移除「今日一词」，改为「`🔗 隐藏连线` / `📊 一个数字`」二选一（`closing_type`: `connection | number`）。
+  - 晚刊结尾：「今晚聊天引子」必须绑定当期 1 条具体新闻，写成 ≤2 句的“二选一轻站队 / 消费观碰撞 / 轻吐槽”问题，内置正反例约束。
+- **先推后落库与调试**：`--dry-run` 仅在终端输出并写入 `tmp-digest-preview.html`（已 gitignore）；`--fetch-only` 输出各源抓取、噪声拦截示例、候选池分布、跨时区转换抽样与 RSS 事件时间线索统计；正式模式须 PushPlus 返回 `code === 200` 后再写入 `digest_runs` 与 `digest_items`。
 
 ---
 
@@ -278,7 +304,9 @@ git push origin main
 ```
 
 ### 6.3 手动触发微信通知测试
-- **方式 A（推荐，GitHub Actions）**：进入 GitHub 仓库 **Actions → Daily Anniversary WeChat Notification → Run workflow** 手动触发，可在日志中查看每条纪念日的 `daysLeft` 判定与推送状态。
+- **方式 A（推荐，GitHub Actions）**：
+  - 纪念日提醒：**Actions → Daily Anniversary WeChat Notification → Run workflow**，可勾选 `force_test: true` 在无命中日期发送通道自检消息。
+  - 早晚双刊：**Actions → Daily Anti-Bubble Digest → Run workflow**，支持输入 `slot`（`auto` / `morning` / `evening`）、`dry_run`（演练不推送不落库）、`force`（忽略今日幂等锁强制重跑）。
 - **方式 B（本地运行，需 Node.js 22+）**：确保环境变量 `NEXT_PUBLIC_SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY`、`PUSHPLUS_TOKEN` 已注入当前终端，执行：
   ```bash
   # 纪念日提醒
@@ -296,8 +324,8 @@ git push origin main
 ## 7. 已知坑点与修改禁区
 
 1. **Node.js 版本兼容性（重要）**：
-   - 当前锁定的 `@supabase/supabase-js` 在 Node.js 环境中依赖原生 `WebSocket`（需 **Node.js 22+**）。因此 `.github/workflows/daily-notify.yml` 已固定使用 `node-version: "22"`，**切勿降级回 Node 20**，否则 `scripts/notify.mjs` 会因缺少 `WebSocket` 报错。
-   - Next.js 浏览器端页面不受此限制，但本地若需执行 `npm run notify` 建议使用 Node 22+。
+   - 当前锁定的 `@supabase/supabase-js` 在 Node.js 环境中依赖原生 `WebSocket`（需 **Node.js 22+**）。因此 `.github/workflows/daily-notify.yml` 与 `.github/workflows/daily-digest.yml` 均已固定使用 `node-version: "22"`，**切勿降级回 Node 20**，否则脚本会因缺少 `WebSocket` 报错。
+   - Next.js 浏览器端页面不受此限制，但本地若需执行 `npm run notify` 或 `npm run digest` 建议使用 Node 22+。
 2. **`lunar-javascript` 缺少官方 TS 类型**：
    - 手写声明文件位于 `src/types/lunar-javascript.d.ts`。**切勿删除**，否则 `npm run build` 会因隐式 `any` 失败；若调用 `lunar-javascript` 新方法，需同步补充该声明文件。
 3. **日期算法双端同步**：
@@ -308,7 +336,7 @@ git push origin main
    - `src/lib/supabase/server.ts` 中 `cookies()` 必须 `await`，且 `setAll` 的参数 `cookiesToSet` 必须显式标注类型（`{ name: string; value: string; options?: CookieOptions }[]`），否则严格模式构建会报隐式 `any`。
 6. **图片标签约定**：
    - 业务页面中渲染用户上传图片使用了原生 `<img>`（搭配 `eslint-disable-next-line @next/next/no-img-element`）以避免外部动态尺寸和 `next/image` 域名限制开销；若改用 `next/image`，需确认 `next.config.ts` 中 `remotePatterns` 覆盖所有图床域名。
-7. **安全与文档维护铁律**：
-   - **严禁**把 `SUPABASE_SERVICE_ROLE_KEY` 或 `PUSHPLUS_TOKEN` 添加 `NEXT_PUBLIC_` 前缀或暴露到客户端代码/Vercel 前端环境变量中。
-   - **严禁**将 `.env.local` 提交到 Git。
-   - 后续若修改数据库表结构、RLS 策略、环境变量或核心目录，**必须同步更新 `supabase/schema.sql`、`src/lib/types.ts`、`.env.example` 与本文件 `AGENTS.md`**。
+7. **安全与文档自动同步铁律**：
+   - **严禁**把 `SUPABASE_SERVICE_ROLE_KEY`、`PUSHPLUS_TOKEN`、`DEEPSEEK_API_KEY` 添加 `NEXT_PUBLIC_` 前缀或暴露到客户端代码/Vercel 前端环境变量中。
+   - **严禁**将 `.env.local` 或临时备份目录（`scripts/_backup_before_refactor/`）提交到 Git。
+   - **自动同步规则**：后续任何改动只要涉及功能、信息源池、过滤规则、Prompt 模板、数据库表结构、RLS 策略、环境变量、依赖或 GitHub Actions 工作流，**必须在提交前自动同步更新 `AGENTS.md`**（以及按需同步 `supabase/schema.sql`、`src/lib/types.ts`、`.env.example`），不得只改代码不改文档。

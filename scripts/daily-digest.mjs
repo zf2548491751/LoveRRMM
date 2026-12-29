@@ -3,7 +3,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createClient } from "@supabase/supabase-js";
 import Parser from "rss-parser";
-import { EVENING_SOURCES, MORNING_SOURCES } from "./digest-sources.mjs";
+import {
+  EVENING_FALLBACK_SOURCE_IDS,
+  EVENING_SOURCES,
+  MORNING_SOURCES,
+} from "./digest-sources.mjs";
 
 // ---------- 本地 .env.local 加载（不覆盖已有环境变量，不打印密钥） ----------
 if (fs.existsSync(".env.local")) {
@@ -28,9 +32,11 @@ const rawSlotArg =
   process.env.DIGEST_SLOT ??
   "";
 
+const SHANGHAI_TZ = "Asia/Shanghai";
+
 function getShanghaiNow() {
   const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
+    timeZone: SHANGHAI_TZ,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -51,19 +57,45 @@ function getShanghaiNow() {
   };
 }
 
+function formatShanghaiDateTime(input) {
+  if (!input) return { full: "", short: "", ts: NaN };
+  const date = input instanceof Date ? input : new Date(input);
+  const ts = date.getTime();
+  if (Number.isNaN(ts)) return { full: "", short: "", ts: NaN };
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: SHANGHAI_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+  const parts = Object.fromEntries(
+    formatter.formatToParts(date).map((p) => [p.type, p.value])
+  );
+  return {
+    full: `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`,
+    short: `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`,
+    ts,
+  };
+}
+
 function resolveSlot(shanghaiNow) {
   const normalized = rawSlotArg.trim().toLowerCase();
   if (normalized === "morning" || normalized === "evening") {
     return normalized;
   }
   if (normalized && normalized !== "auto") {
-    console.error(`[Error] 无效的 --slot 参数: ${rawSlotArg}（可选 morning / evening / auto）`);
+    console.error(
+      `[Error] 无效的 --slot 参数: ${rawSlotArg}（可选 morning / evening / auto）`
+    );
     process.exit(1);
   }
   return shanghaiNow.hour < 14 ? "morning" : "evening";
 }
 
-// ---------- 环境变量 ----------
+// ---------- 环境变量与常量 ----------
 const SUPABASE_URL = process.env.NEXT_PUBLIC_SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const PUSHPLUS_TOKEN = process.env.PUSHPLUS_TOKEN;
@@ -72,13 +104,13 @@ const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
 const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL?.trim() || "deepseek-chat";
 
 const FETCH_TIMEOUT_MS = 8000;
-const MAX_SUMMARY_LEN = 250;
+const MAX_SUMMARY_LEN = 360; // 保留更完整的开头时间线索（不抓正文页面）
 const MAX_CANDIDATES = 50;
 const MIN_CANDIDATES = 5;
+const TARGET_EVENING_MIN = 6;
+const RELAXED_MAX_AGE_HOURS = 168;
 const DEFAULT_UA =
   "Mozilla/5.0 (compatible; CoupleSpaceDigest/1.0; +https://github.com/zf2548491751/LoveRRMM)";
-const WIKI_UA =
-  "CoupleSpaceDigest/1.0 (https://github.com/zf2548491751/LoveRRMM)";
 
 const TRACKING_PARAMS = new Set([
   "spm",
@@ -104,11 +136,13 @@ const rssParser = new Parser({
       ["content:encoded", "contentEncoded"],
       ["summary", "summary"],
       ["description", "description"],
+      ["pubDate", "pubDate"],
+      ["updated", "updated"],
     ],
   },
 });
 
-// ---------- 工具函数 ----------
+// ---------- 文本 / URL 工具 ----------
 function decodeEntities(str) {
   return str
     .replace(/&nbsp;/gi, " ")
@@ -182,12 +216,10 @@ function sha256(str) {
   return crypto.createHash("sha256").update(str).digest("hex");
 }
 
-function isWithinMaxAge(publishedAt, maxAgeHours, nowMs) {
+function isWithinMaxAge(publishedTs, maxAgeHours, nowMs) {
   if (maxAgeHours == null) return true;
-  if (!publishedAt) return true;
-  const ts = new Date(publishedAt).getTime();
-  if (Number.isNaN(ts)) return true;
-  return nowMs - ts <= maxAgeHours * 3600 * 1000;
+  if (!Number.isFinite(publishedTs)) return true;
+  return nowMs - publishedTs <= maxAgeHours * 3600 * 1000;
 }
 
 function normalizeTitleKey(title) {
@@ -196,7 +228,171 @@ function normalizeTitleKey(title) {
     .replace(/[\s\p{P}\p{S}]+/gu, "");
 }
 
-// ---------- Supabase 客户端（兼容 Node 18 / 22） ----------
+// 轻量检测 RSS 标题/摘要中是否含事件时间或统计时段线索（仅用于 fetch-only 统计）
+function detectRssEventTimeCue(item) {
+  const text = `${item.title} ${item.summary}`;
+  const periodPatterns = [
+    /20\d{2}年\d{1,2}月(数据|统计|利润|营收|CPI|PPI|销量|增长|下降)?/i,
+    /今年前\d+个月|前三季度|上半年|下半年|第[一二三四]季度|Q[1-4]\s*20\d{2}|20\d{2}年至今|截至目前|过去\d+年/i,
+    /\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+20\d{2}\b|\bfrom\s+20\d{2}\s+to\s+20\d{2}\b|\bsince\s+20\d{2}\b/i,
+  ];
+  for (const re of periodPatterns) {
+    const m = text.match(re);
+    if (m) return { type: "period", cue: m[0] };
+  }
+  const exactPatterns = [
+    /\d{1,2}月\d{1,2}日/,
+    /昨日|昨天|前天|今日|今天(早间|上午|下午|晚间|凌晨)|当地时间\d{1,2}日|本周[一二三四五六日天]|上周[一二三四五六日天]/,
+    /\b(yesterday|on\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+\d{1,2})\b/i,
+  ];
+  for (const re of exactPatterns) {
+    const m = text.match(re);
+    if (m) return { type: "exact", cue: m[0] };
+  }
+  return { type: "unknown", cue: null };
+}
+
+// ---------- 代码层噪声黑名单过滤（晚刊严格执行） ----------
+const EVENING_SOURCE_NOISE_RULES = {
+  solidot: [
+    {
+      reason: "纯科研/生物/天文/冷知识",
+      re: /基因|昆虫|蚂蚁|果蝇|小鼠|菌株|细菌|病毒株|细胞实验|蛋白质|天文|星系|黑洞|系外行星|望远镜|火星车|考古|古生物|化石|恐龙|新物种|量子纠缠|超导|粒子对撞|物理学家|生物学家/i,
+    },
+    {
+      reason: "纯数学难题",
+      re: /数学家|猜想|定理|素数|几何证明|拓扑|黎曼|费马|算法复杂度/,
+    },
+    {
+      reason: "开源小工具/内核/漏洞补丁",
+      re: /linux\s*内核|kernel|发行版|ubuntu|fedora|debian|arch\s*linux|git\s*\d|编译器|gcc|llvm|rust\s*\d|python\s*3\.|开源工具|命令行|shell|vim|emacs|cve-\d+|漏洞补丁|安全补丁|firefox\s*\d|chrome\s*\d|驱动更新/i,
+    },
+  ],
+  mashable: [
+    {
+      reason: "每日猜词攻略/占卜月相",
+      re: /\b(wordle|connections|strands|mini crossword|quordle|pips|nyt\b.*(hint|answer|clue)|hints?\s+and\s+answers?|moon phase|horoscope|today's\s+wordle)\b/i,
+    },
+    {
+      reason: "导购打折/affiliate 榜单",
+      re: /\b(deals?|on sale|discount|save\s*\$?\d|best\s+.+\s+to\s+buy|gift\s+guide|shop\s+now|off\s+at\s+amazon|price\s+drop|where\s+to\s+buy|promo\s+code|coupon|lowest\s+price|bundle\s+deal|mashable\s+shopping)\b/i,
+    },
+  ],
+  ithome: [
+    {
+      reason: "降价促销/国补券广告",
+      re: /国补|领券|到手价|史低|直降|立减|补贴价|低至\s*\d|促销|特惠|限时优惠|京东|天猫|淘宝|拼多多|大促|秒杀|券后|优惠券|首发价\s*\d+元.*购|开售.*补贴/,
+    },
+    {
+      reason: "固件/驱动/测试版更新日志",
+      re: /固件|驱动|beta|测试版|更新日志|推送.*更新|版本号|预览版|公测版|内测|补丁|修复.*bug|release\s*candidate|rc\d+/i,
+    },
+    {
+      reason: "小众配件",
+      re: /充电宝|手机壳|保护壳|数据线|扩展坞|散热背夹|钢化膜|键帽|鼠标垫|表带|转接头|读卡器|贴膜/,
+    },
+    {
+      reason: "纯参数跑分/爆料快讯",
+      re: /跑分|geekbench|安兔兔|入网|工信部|3c认证|渲染图|曝光.*参数|拆解|sku|工程机/i,
+    },
+  ],
+  "wired-business": [
+    {
+      reason: "导购评测榜单",
+      re: /\b(best\s+.+\s+202\d|buying\s+guide|review:|tested:|deals?|gift\s+guide|promo\s+code|coupon|wired\s+recommends)\b/i,
+    },
+    {
+      reason: "播客/电台预告",
+      re: /\b(podcast|listen:|episode\s+\d+|transcript)\b/i,
+    },
+  ],
+  "wired-culture": [
+    {
+      reason: "导购评测榜单",
+      re: /\b(best\s+.+\s+202\d|buying\s+guide|review:|tested:|deals?|gift\s+guide|promo\s+code|coupon|what\s+to\s+watch)\b/i,
+    },
+    {
+      reason: "影视剧单集剧评/乐评/书评",
+      re: /\b(recap|episode\s+\d+|spoiler|season\s+\d+\s+finale|movie\s+review|album\s+review|book\s+review)\b/i,
+    },
+    {
+      reason: "播客/电台预告",
+      re: /\b(podcast|playlist|listen:)\b/i,
+    },
+  ],
+  "npr-culture": [
+    {
+      reason: "播客/电台节目预告",
+      re: /\b(podcast|tiny\s+desk|npr\s+music|playlist|new\s+music\s+friday|listen:|episode\s+\d+|all\s+songs\s+considered|pop\s+culture\s+happy\s+hour)\b/i,
+    },
+    {
+      reason: "乐评/书评/小众演艺动态",
+      re: /\b(album\s+review|book\s+review|movie\s+review|recap|spoiler|box\s+office|grammy|emmy|oscar|red\s+carpet|tour\s+dates|broadway|in\s+memoriam|obituary)\b/i,
+    },
+  ],
+  "cnbc-business": [
+    {
+      reason: "纯大盘涨跌播报",
+      re: /\b(dow|s&p\s*500|nasdaq|stocks?\s+(rise|fall|drop|gain|slip|climb|slide|close|edge|jump|tumble|rally|dip)|wall\s+street|futures|treasury\s+yields?|market\s+open|premarket|closing\s+bell|5\s+things\s+to\s+know\s+before\s+the\s+stock\s+market)\b/i,
+    },
+    {
+      reason: "财报前瞻/纯股价异动",
+      re: /\b(earnings\s+preview|stocks?\s+making\s+the\s+biggest\s+moves|shares?\s+(jump|plunge|soar|tumble|surge|sink|pop|fall|rise|slip)|analyst\s+upgrades?|price\s+target|dividend|ipo\s+filing)\b/i,
+    },
+  ],
+  gcores: [
+    {
+      reason: "播客/电台预告",
+      re: /电台|播客|gadio|vol\.\s*\d+|节目预告|机核电台|核市奇谭/i,
+    },
+    {
+      reason: "商城卖货/促销/抽奖/影游PV",
+      re: /商城|预售|促销|折扣|优惠|抽奖|福利|限时|好物推荐|种草|清单|团购|周边上新|吉考斯|首曝pv|实机演示|宣传片|试玩版/i,
+    },
+  ],
+  ifanr: [
+    {
+      reason: "播客/早报预告",
+      re: /播客|电台|早报｜|早报\||节目预告/i,
+    },
+    {
+      reason: "商城卖货/促销/抽奖/折扣",
+      re: /商城|预售|促销|折扣|优惠|抽奖|福利|限时|好物推荐|种草|清单|团购|开箱.*送|爱范儿.*商店/,
+    },
+  ],
+  huxiu: [
+    {
+      reason: "公关通稿/纯B2B/SaaS/垂类软文",
+      re: /\b(b2b|saas|erp|crm)\b|数智化转型|供应链金融|工业互联网|专精特新|宣布完成.*融资|战略合作|发布会回顾|品牌专访|荣获.*奖|数字化底座/i,
+    },
+  ],
+};
+
+const EVENING_GLOBAL_NOISE_RULES = [
+  {
+    reason: "纯学术论文/冷门科普",
+    re: /\b(nature|science|cell)\s+(journal|study|paper)|论文显示|发表于\s*《?(nature|science|cell)|科学家发现|研究发现.*小鼠|基因编辑|黑洞|星系|化石|新物种/i,
+  },
+  {
+    reason: "宏观硬时政/地缘/关税/利率",
+    re: /美联储|央行利率|加息|降息|关税|军事打击|导弹|外交制裁|停火谈判|北约|核协议|\b(federal reserve|interest rate cut|rate hike|tariff war|military strike|missile strike)\b/i,
+  },
+];
+
+function filterNoiseItem(item, slot) {
+  if (slot !== "evening") return { blocked: false, reason: null };
+  const text = `${item.title} ${item.summary}`;
+  const sourceRules = EVENING_SOURCE_NOISE_RULES[item.sourceId] ?? [];
+  for (const rule of sourceRules) {
+    if (rule.re.test(text)) return { blocked: true, reason: rule.reason };
+  }
+  for (const rule of EVENING_GLOBAL_NOISE_RULES) {
+    if (rule.re.test(text)) return { blocked: true, reason: rule.reason };
+  }
+  return { blocked: false, reason: null };
+}
+
+// ---------- Supabase 客户端（兼容 Node 18 / 20 / 22） ----------
 function createSupabaseAdmin() {
   if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return null;
   return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
@@ -212,7 +408,8 @@ async function fetchTextWithTimeout(url, headers = {}) {
   const res = await fetch(url, {
     headers: {
       "User-Agent": DEFAULT_UA,
-      Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9, */*;q=0.8",
+      Accept:
+        "application/rss+xml, application/atom+xml, application/xml, text/xml, application/json;q=0.9, */*;q=0.8",
       ...headers,
     },
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -224,18 +421,29 @@ async function fetchTextWithTimeout(url, headers = {}) {
   return await res.text();
 }
 
-async function fetchRssSource(source, nowMs) {
+async function fetchRssSource(source, nowMs, overrideMaxAgeHours = undefined) {
   const xml = await fetchTextWithTimeout(source.url);
   const feed = await rssParser.parseString(xml);
   const items = [];
+  const effectiveMaxAge =
+    overrideMaxAgeHours !== undefined ? overrideMaxAgeHours : source.maxAgeHours;
+  let expiredCount = 0;
+
   for (const entry of feed.items ?? []) {
     if (items.length >= source.maxItems) break;
     const rawLink = entry.link || entry.guid;
     const url = normalizeUrl(rawLink);
-    const title = cleanText(entry.title, 160);
+    const title = cleanText(entry.title, 180);
     if (!url || !title) continue;
-    const publishedAt = entry.isoDate || entry.pubDate || null;
-    if (!isWithinMaxAge(publishedAt, source.maxAgeHours, nowMs)) continue;
+
+    // 保留原始 RSS 发布时间（含原时区），同时转为北京时间 YYYY-MM-DD HH:mm
+    const rawPublishedAt = entry.pubDate || entry.updated || entry.isoDate || "";
+    const parsedTime = formatShanghaiDateTime(entry.isoDate || rawPublishedAt);
+    if (!isWithinMaxAge(parsedTime.ts, effectiveMaxAge, nowMs)) {
+      expiredCount += 1;
+      continue;
+    }
+
     const rawSummary =
       entry.contentSnippet ||
       entry.summary ||
@@ -243,21 +451,31 @@ async function fetchRssSource(source, nowMs) {
       entry.contentEncoded ||
       entry.content ||
       "";
+    const ageHours = Number.isFinite(parsedTime.ts)
+      ? Math.max(0, Math.round(((nowMs - parsedTime.ts) / 3600000) * 10) / 10)
+      : null;
+
     items.push({
       sourceId: source.id,
       sourceName: source.name,
       categoryHint: source.categoryHint,
+      maxPoolItems: source.maxPoolItems ?? 6,
+      maxSelected: source.maxSelected ?? null,
       title,
       url,
       urlHash: sha256(url),
       summary: cleanText(rawSummary, MAX_SUMMARY_LEN),
-      publishedAt,
+      rawPublishedAt: rawPublishedAt || "(无发布时间)",
+      publishedAt: parsedTime.full,
+      publishedAtShort: parsedTime.short,
+      publishedTs: parsedTime.ts,
+      ageHours,
     });
   }
-  return items;
+  return { items, expiredCount, totalFeedItems: (feed.items ?? []).length };
 }
 
-async function fetchHnSource(source, nowMs) {
+async function fetchHnSource(source, nowMs, overrideMaxAgeHours = undefined) {
   const idsText = await fetchTextWithTimeout(source.url, {
     Accept: "application/json",
   });
@@ -274,6 +492,10 @@ async function fetchHnSource(source, nowMs) {
     })
   );
   const items = [];
+  const effectiveMaxAge =
+    overrideMaxAgeHours !== undefined ? overrideMaxAgeHours : source.maxAgeHours;
+  let expiredCount = 0;
+
   for (const r of settled) {
     if (items.length >= source.maxItems) break;
     if (r.status !== "fulfilled" || !r.value) continue;
@@ -281,97 +503,109 @@ async function fetchHnSource(source, nowMs) {
     if (entry.type !== "story" || !entry.url || !entry.title) continue;
     const url = normalizeUrl(entry.url);
     if (!url) continue;
-    const publishedAt = entry.time
+    const rawPublishedAt = entry.time
       ? new Date(entry.time * 1000).toISOString()
+      : "";
+    const parsedTime = formatShanghaiDateTime(rawPublishedAt);
+    if (!isWithinMaxAge(parsedTime.ts, effectiveMaxAge, nowMs)) {
+      expiredCount += 1;
+      continue;
+    }
+    const ageHours = Number.isFinite(parsedTime.ts)
+      ? Math.max(0, Math.round(((nowMs - parsedTime.ts) / 3600000) * 10) / 10)
       : null;
-    if (!isWithinMaxAge(publishedAt, source.maxAgeHours, nowMs)) continue;
     items.push({
       sourceId: source.id,
       sourceName: source.name,
       categoryHint: source.categoryHint,
-      title: cleanText(entry.title, 160),
+      maxPoolItems: source.maxPoolItems ?? 7,
+      maxSelected: source.maxSelected ?? null,
+      title: cleanText(entry.title, 180),
       url,
       urlHash: sha256(url),
       summary: cleanText(
         `Hacker News 热门讨论（热度 ${entry.score ?? 0}，评论 ${entry.descendants ?? 0}）`,
         MAX_SUMMARY_LEN
       ),
-      publishedAt,
+      rawPublishedAt: rawPublishedAt || "(无发布时间)",
+      publishedAt: parsedTime.full,
+      publishedAtShort: parsedTime.short,
+      publishedTs: parsedTime.ts,
+      ageHours,
     });
   }
-  return items;
+  return { items, expiredCount, totalFeedItems: targetIds.length };
 }
 
-async function fetchWikiSource(source, shanghaiNow) {
-  const url = source.url
-    .replace("{MM}", shanghaiNow.month)
-    .replace("{DD}", shanghaiNow.day);
-  const text = await fetchTextWithTimeout(url, {
-    "User-Agent": WIKI_UA,
-    Accept: "application/json",
-  });
-  const data = JSON.parse(text);
-  const selected = Array.isArray(data?.selected) ? data.selected : [];
-  const items = [];
-  for (const ev of selected) {
-    if (items.length >= source.maxItems) break;
-    const firstPage = ev?.pages?.[0];
-    const pageUrl =
-      firstPage?.content_urls?.desktop?.page ||
-      firstPage?.content_urls?.mobile?.page;
-    const normUrl = normalizeUrl(pageUrl);
-    if (!normUrl || !ev?.text) continue;
-    const yearLabel = ev.year ? `${ev.year}年` : "历史上的今天";
-    const title = cleanText(`${yearLabel}：${ev.text}`, 160);
-    const extract = cleanText(firstPage?.extract || ev.text, MAX_SUMMARY_LEN);
-    items.push({
-      sourceId: source.id,
-      sourceName: source.name,
-      categoryHint: source.categoryHint,
-      title,
-      url: normUrl,
-      urlHash: sha256(normUrl),
-      summary: extract,
-      publishedAt: null,
-    });
-  }
-  return items;
-}
-
-async function fetchAllSources(sources, shanghaiNow) {
+async function fetchAllSources(sources, slot, overrideMaxAgeHours = undefined) {
   const nowMs = Date.now();
-  const tasks = sources.map((source) => {
-    if (source.type === "hn") return fetchHnSource(source, nowMs);
-    if (source.type === "wiki") return fetchWikiSource(source, shanghaiNow);
-    return fetchRssSource(source, nowMs);
-  });
+  const tasks = sources.map((source) =>
+    source.type === "hn"
+      ? fetchHnSource(source, nowMs, overrideMaxAgeHours)
+      : fetchRssSource(source, nowMs, overrideMaxAgeHours)
+  );
   const settled = await Promise.allSettled(tasks);
   const report = [];
-  const allItems = [];
+  const allKept = [];
+  const allBlocked = [];
+
   settled.forEach((result, idx) => {
     const source = sources[idx];
     if (result.status === "fulfilled") {
-      const count = result.value.length;
-      console.log(`[Fetch OK] ${source.name} (${source.id}): ${count} 条`);
-      report.push({ source, ok: true, count, error: null });
-      allItems.push(...result.value);
+      const { items, expiredCount, totalFeedItems } = result.value;
+      const kept = [];
+      const blocked = [];
+      for (const item of items) {
+        const check = filterNoiseItem(item, slot);
+        if (check.blocked) {
+          blocked.push({ ...item, blockReason: check.reason });
+        } else {
+          kept.push(item);
+        }
+      }
+      console.log(
+        `[Fetch OK] ${source.name} (${source.id}): Feed=${totalFeedItems}, 过窗=${items.length}, 拦截=${blocked.length}, 留用=${kept.length}${expiredCount ? `, 过期=${expiredCount}` : ""}`
+      );
+      report.push({
+        source,
+        ok: true,
+        rawCount: items.length,
+        keptCount: kept.length,
+        blocked,
+        expiredCount,
+        error: null,
+      });
+      allKept.push(...kept);
+      allBlocked.push(...blocked);
     } else {
       const reason =
         result.reason?.name === "TimeoutError"
           ? `超时 (>${FETCH_TIMEOUT_MS}ms)`
           : result.reason?.message || String(result.reason);
       console.warn(`[Fetch FAIL] ${source.name} (${source.id}): ${reason}`);
-      report.push({ source, ok: false, count: 0, error: reason });
+      report.push({
+        source,
+        ok: false,
+        rawCount: 0,
+        keptCount: 0,
+        blocked: [],
+        expiredCount: 0,
+        error: reason,
+      });
     }
   });
-  return { report, allItems };
+  return { report, allItems: allKept, allBlocked };
 }
 
-// ---------- 第一层去重 + 均衡采样 ----------
-async function loadRecentHistory(supabase) {
+// ---------- 第一层去重 + 单源均衡采样 ----------
+async function loadRecentHistory(supabase, shanghaiNow) {
   if (!supabase) {
     console.warn("[Warn] 未配置 Supabase，去重历史降级为空数组");
-    return { recentUrlHashes: new Set(), recentTopics: [] };
+    return {
+      recentUrlHashes: new Set(),
+      recentTopics: [],
+      todayMorningTopics: [],
+    };
   }
   try {
     const sevenDaysAgo = new Date(
@@ -380,33 +614,51 @@ async function loadRecentHistory(supabase) {
     const threeDaysAgoMs = Date.now() - 3 * 24 * 3600 * 1000;
     const { data, error } = await supabase
       .from("digest_items")
-      .select("url_hash, title, topic_tag, created_at")
+      .select("url_hash, title, topic_tag, slot, created_at")
       .gte("created_at", sevenDaysAgo)
       .order("created_at", { ascending: false })
       .limit(200);
 
-    if (error) {
-      throw new Error(error.message);
-    }
+    if (error) throw new Error(error.message);
+
     const recentUrlHashes = new Set();
     const recentTopics = [];
+    const todayMorningTopics = [];
+
     for (const row of data ?? []) {
       if (row.url_hash) recentUrlHashes.add(row.url_hash);
-      const ts = new Date(row.created_at).getTime();
-      if (!Number.isNaN(ts) && ts >= threeDaysAgoMs) {
+      const createdSh = formatShanghaiDateTime(row.created_at);
+      if (
+        Number.isFinite(createdSh.ts) &&
+        createdSh.ts >= threeDaysAgoMs
+      ) {
         recentTopics.push({
+          title: row.title || "",
+          topic_tag: row.topic_tag || "",
+          slot: row.slot || "",
+        });
+      }
+      if (
+        row.slot === "morning" &&
+        createdSh.full.startsWith(shanghaiNow.dateStr)
+      ) {
+        todayMorningTopics.push({
           title: row.title || "",
           topic_tag: row.topic_tag || "",
         });
       }
     }
-    return { recentUrlHashes, recentTopics };
+    return { recentUrlHashes, recentTopics, todayMorningTopics };
   } catch (err) {
     if (DRY_RUN) {
       console.warn(
         `[Warn] dry-run 读取去重历史失败（将按空历史继续）: ${err.message}`
       );
-      return { recentUrlHashes: new Set(), recentTopics: [] };
+      return {
+        recentUrlHashes: new Set(),
+        recentTopics: [],
+        todayMorningTopics: [],
+      };
     }
     throw err;
   }
@@ -425,13 +677,22 @@ function dedupeAndSample(rawItems, recentUrlHashes, recentTopics) {
     if (titleKey && seenTitles.has(titleKey)) continue;
     seenHashes.add(item.urlHash);
     if (titleKey) seenTitles.add(titleKey);
-    if (!buckets.has(item.sourceId)) buckets.set(item.sourceId, []);
-    buckets.get(item.sourceId).push(item);
+    if (!buckets.has(item.sourceId)) {
+      buckets.set(item.sourceId, {
+        cap: item.maxPoolItems ?? 6,
+        items: [],
+      });
+    }
+    const bucket = buckets.get(item.sourceId);
+    // 单源池上限截断，避免高频大户源淹没其他源
+    if (bucket.items.length < bucket.cap) {
+      bucket.items.push(item);
+    }
   }
 
-  // 按源轮询均衡采样，避免高频源霸榜
+  // 按源轮询均衡采样
   const selected = [];
-  const queues = [...buckets.values()];
+  const queues = [...buckets.values()].map((b) => b.items);
   let round = 0;
   while (selected.length < MAX_CANDIDATES) {
     let added = false;
@@ -453,60 +714,121 @@ function dedupeAndSample(rawItems, recentUrlHashes, recentTopics) {
 }
 
 // ---------- DeepSeek 主编筛选 + 第二层语义去重 ----------
-function buildPrompt(slot, shanghaiNow, candidates, recentTopics) {
+function buildTimeRulesText(slot) {
+  const staleHint =
+    slot === "morning"
+      ? "\n- 早刊旧闻过滤：若某条候选标注了 `[发布已超48h]` 且无新进展，优先降权或不选；若因重要不得不选，必须在 `event_time` 或 `summary` 中交代发生背景。"
+      : "";
+  return `【事件发生时间提取规则（严禁编造，严格区分发生时间与报道发布时间）】
+- 每条候选都提供了 \`发布时间(北京时间)\`，仅代表媒体发稿时刻。
+- 必须输出独立字段 \`event_time\`（字符串或 null）和 \`event_time_type\`（三选一：\`"exact"\` / \`"period"\` / \`"unknown"\`）：
+  1. 原文明确写了发生日期或相对时间（结合发布时间换算，如发布于 2026-12-29 写“昨日”→“12月28日”；“12月24日检测到攻击”→“12月24日”；若写了“当地时间28日晚”等精确时段也一并保留，但严禁无中生有补具体几点）：设 \`event_time_type: "exact"\`，\`event_time\` 填简短时间。
+  2. 阶段性数据、政策统计或长期趋势（如“2026年11月数据”“2014年至今”“今年前9个月”）：设 \`event_time_type: "period"\`，\`event_time\` 填对应时段。
+  3. 原文完全没写明事件发生时间：设 \`event_time_type: "unknown"\`，\`event_time: null\`。**严禁把发稿时间冒充成发生时间**。
+- 不要自行输出 \`published_at\`，脚本会直接从本地候选回填真实北京时间发布时间。${staleHint}`;
+}
+
+function buildPrompt(
+  slot,
+  shanghaiNow,
+  candidates,
+  recentTopics,
+  todayMorningTopics,
+  relaxedQuota
+) {
   const isMorning = slot === "morning";
-  const slotTitle = isMorning ? "早报（看世界 & 拓视野）" : "晚报（看人间 & 破壁垒）";
-  const roleDesc = isMorning
-    ? "挑选 5-6 条最有价值的资讯，尽量覆盖：世界要闻、科技/AI 前沿、商业趋势，帮读者跳出信息茧房了解今天全球在发生什么。"
-    : "挑选 5-6 条最有启发性的内容，尽量覆盖：大众文化/社会议题、跨界科学/历史冷知识、有趣产品或深度阅读，适合睡前轻松拓展认知。";
-  const closingDesc = isMorning
-    ? '文末附带「今日一词」：`closing_title` 填 "今日一词"，`closing_note` 用 2 句话解释一个来自当天热点或跨学科的新鲜概念/术语。'
-    : '文末附带「今晚聊天引子」：`closing_title` 填 "今晚聊天引子"，`closing_note` 给出 1 个温暖有趣、适合情侣之间睡前聊 5 分钟的开放式问题。';
+  const slotTitle = isMorning
+    ? "早报（看世界 & 拓视野）"
+    : "晚报（商业消费 · 城市社会 · 饭桌谈资）";
+
+  const morningBlacklist =
+    isMorning || todayMorningTopics.length === 0
+      ? ""
+      : `\n【今日早刊已入选（晚刊严禁重复报道或换皮转述）】\n${todayMorningTopics
+          .map(
+            (t, i) =>
+              `${i + 1}. ${t.title}${t.topic_tag ? ` [话题:${t.topic_tag}]` : ""}`
+          )
+          .join("\n")}\n`;
 
   const blacklist =
     recentTopics.length > 0
       ? recentTopics
-          .map((t, i) => `${i + 1}. ${t.title}${t.topic_tag ? ` [话题:${t.topic_tag}]` : ""}`)
+          .map(
+            (t, i) =>
+              `${i + 1}. ${t.title}${t.topic_tag ? ` [话题:${t.topic_tag}]` : ""}`
+          )
           .join("\n")
       : "（近 3 天暂无已推送记录）";
 
   const candidateText = candidates
-    .map(
-      (c) =>
-        `[${c.candidate_id}] 来源：${c.sourceName} | 建议板块：${c.categoryHint}\n标题：${c.title}\n摘要：${c.summary || "（无摘要）"}`
-    )
+    .map((c) => {
+      const staleTag =
+        c.ageHours != null && c.ageHours > 48 ? " [发布已超48h]" : "";
+      return `[${c.candidate_id}] 来源：${c.sourceName} | 建议板块：${c.categoryHint} | 发布时间(北京时间)：${c.publishedAt || "未知"}${staleTag}\n标题：${c.title}\n摘要：${c.summary || "（无摘要）"}`;
+    })
     .join("\n\n");
 
-  const systemPrompt = `你是一份温暖克制、反信息茧房的双刊简报主编，为情侣读者撰写每日${slotTitle}。
-请严格输出合法的 JSON 对象，不要包含任何 Markdown 代码块标记或额外说明。`;
+  const systemPrompt = isMorning
+    ? `你是一份克制犀利、反信息茧房的早刊主编，为读者挑选全球要闻、科技前沿与商业趋势。\n请严格输出合法的 JSON 对象，不要包含 Markdown 代码块或任何额外文字。`
+    : `你是一份懂商业、懂城市生活、擅长抓现实反差的晚刊主编，专门挑选“能当饭桌谈资”的新闻。\n请严格输出合法的 JSON 对象，不要包含 Markdown 代码块或任何额外文字。`;
+
+  const slotRules = isMorning
+    ? `1. 挑选 5-6 条最有价值的资讯，覆盖：世界要闻、科技/AI 前沿、商业趋势，帮读者了解今天全球在发生什么。
+2. 剔除标题党、纯娱乐八卦、软文广告与无信息密度的情绪文。
+3. 每条底部的 \`why_it_matters\`（展示为“👀 一句看点”）：写 1 句口语化、有信息密度或轻微锐评的话，不要说教，严禁出现“人类智识”“数字时代的长情”“反思我们如何定义”“关乎生态与农业”“鲜活样本”“重新定义XX的价值”等 AI 升华套话。
+4. 结尾模块（**已移除「今日一词」**，严禁输出教科书式名词解释）：在以下两种形式中**二选一**：
+   - 若当天入选新闻中有 2 条存在明显因果或趋势关联：\`closing_type: "connection"\`，\`closing_title: "🔗 隐藏连线"\`，\`closing_note\` 用 2-3 句话点出它们合起来说明什么趋势；
+   - 否则：\`closing_type: "number"\`，\`closing_title: "📊 一个数字"\`，\`closing_note\` 抓取当天最反常识的一组数字做对比解读，严格控制在 80 字以内。`
+    : `1. **选题标准**：优先选“有现实反差、有具体数字、和钱包/工作/城市生活/大厂热点有关、能当饭桌谈资”的新闻。
+2. **硬性排除**：纯学术论文/冷门科普（如基因改造、昆虫、天文冷知识）、纯数学难题、抽象哲学文化评论、小众开源/怀旧工具、程序员圈自嗨、宏观地缘/关税/央行利率硬时政、公关通稿/导购打折/猜词攻略/播客预告/大盘涨跌播报。
+3. **6 条栏目定位配比参考**：
+   - 2 条 商业消费 / 行业洗牌
+   - 2 条 社会城市观察
+   - 1 条 大众可感知的 AI / 数码热点
+   - 1 条 轻奇闻或文化流行
+4. **单源配额**：Solidot 最多入选 1 条（且只允许商业消费、大公司动态、社会趋势）；${
+        relaxedQuota
+          ? "当前已触发兜底放宽，非 Solidot 高质量商业/社会源最多可入选 2 条。"
+          : "常规模式下**每个信源最多入选 1 条**。"
+      }
+5. **一句看点（\`why_it_matters\`）**：1 句话，口语化、有信息密度或轻微锐评，不要说教。严禁 AI 升华套话（如“人类智识”“数字时代的长情”“反思我们如何定义”“关乎生态与农业”“鲜活样本”“重新定义XX的价值”等）。
+6. **今晚聊天引子（\`closing_note\`）**：
+   - \`closing_type: "chat"\`，\`closing_title: "今晚聊天引子"\`。
+   - **必须绑定当天晚刊里的 1 条具体新闻**，写成一个可直接抛给朋友/伴侣的“二选一轻站队 / 消费观碰撞 / 轻吐槽”问题，不超过 2 句话，有张力、容易接话。
+   - 禁止生成“改造日常习惯/变慢变愉快/聊聊梦想”之类的温吞鸡汤题。
+   - 反例（差）：如果你们可以一起改造一个日常小习惯变得更慢更愉快，最想改哪个？
+   - 正例（好）：同样预算买钻戒，一折买同参数人工钻，还是坚持买天然钻/干脆买黄金？你会觉得省钱派务实，还是少了点仪式感？`;
 
   const userPrompt = `今天是北京时间 ${shanghaiNow.dateStr}。
 任务要求：
-1. ${roleDesc}
-2. 严禁与下方「近 3 天已推黑名单」发生主题或事件重复（包括同一事件的换皮报道/不同媒体转述）。
-3. 剔除标题党、纯娱乐八卦、低质情绪宣泄、软文广告。
-4. 英文候选必须改写为自然流畅、克制准确的简体中文，不要机翻腔。
-5. **防幻觉红线**：只允许引用下方候选列表中的数字 \`candidate_id\`，禁止自己编造或输出任何 URL。同一 \`candidate_id\` 只能出现一次。
-6. 尽量保持来源和板块多元，不要连续挑同一来源的多条内容。
-7. ${closingDesc}
+${slotRules}
+- 严禁与「近 3 天已推黑名单」发生主题或事件重复（包括同一事件换皮转述）。
+- 英文候选必须改写为自然流畅、克制准确的简体中文，不要机翻腔。
+- **防幻觉红线**：只允许引用下方候选列表中的数字 \`candidate_id\`，禁止编造任何 URL 或发布时间。同一 \`candidate_id\` 只能出现一次。
+
+${buildTimeRulesText(slot)}
 
 输出 JSON 结构必须严格为：
 {
-  "headline": "一句话概括本期总标题（12-22字，温暖清晰不标题党）",
+  "headline": "一句话概括本期总标题（12-22字，有画面感或数字感，不标题党）",
   "items": [
     {
       "candidate_id": 1,
-      "category": "板块短标签（如 世界要闻 / 科技前沿 / 商业趋势 / 跨界科学 / 历史冷知识 / 文化观察 / 深度阅读）",
+      "category": "板块短标签（如 商业消费 / 行业洗牌 / 社会观察 / 城市生活 / AI数码 / 文化流行 / 世界要闻 / 科技前沿）",
       "title": "精炼中文标题（14-28字）",
-      "summary": "两句核心事实，客观克制（50-100字）",
-      "why_it_matters": "一句‘为什么值得了解’（20-45字）",
-      "topic_tag": "2-6字短话题标签，用于后续语义去重"
+      "event_time": "12月28日 或 2026年11月数据 或 null",
+      "event_time_type": "exact | period | unknown",
+      "summary": "两句核心事实，保留关键数字与反差（50-105字）",
+      "why_it_matters": "一句看点（口语化、有信息密度或轻锐评，18-42字，禁AI升华套话）",
+      "topic_tag": "2-6字短话题标签，用于语义去重"
     }
   ],
-  "closing_title": "${isMorning ? "今日一词" : "今晚聊天引子"}",
-  "closing_note": "收尾内容正文"
+  "closing_type": "${isMorning ? "connection | number" : "chat"}",
+  "closing_title": "${isMorning ? "🔗 隐藏连线 或 📊 一个数字" : "今晚聊天引子"}",
+  "closing_note": "收尾内容正文（不要重复带标题前缀）"
 }
-
+${morningBlacklist}
 【近 3 天已推黑名单】
 ${blacklist}
 
@@ -516,12 +838,27 @@ ${candidateText}`;
   return { systemPrompt, userPrompt };
 }
 
-function validateAndHydrate(parsed, candidates) {
+function normalizeEventTime(rawType, rawEventTime) {
+  const cleaned =
+    rawEventTime == null ? "" : cleanText(String(rawEventTime), 48);
+  const isEmpty =
+    !cleaned || /^(null|none|unknown|未知|无|暂无)$/i.test(cleaned);
+  if (rawType === "exact" && !isEmpty) {
+    return { event_time_type: "exact", event_time: cleaned };
+  }
+  if (rawType === "period" && !isEmpty) {
+    return { event_time_type: "period", event_time: cleaned };
+  }
+  return { event_time_type: "unknown", event_time: null };
+}
+
+function validateAndHydrate(parsed, candidates, slot, relaxedQuota) {
   if (!parsed || typeof parsed !== "object") {
     throw new Error("DeepSeek 返回非对象 JSON");
   }
   const candidateMap = new Map(candidates.map((c) => [c.candidate_id, c]));
   const usedIds = new Set();
+  const sourceCount = new Map();
   const hydratedItems = [];
 
   for (const raw of Array.isArray(parsed.items) ? parsed.items : []) {
@@ -529,20 +866,42 @@ function validateAndHydrate(parsed, candidates) {
     if (!Number.isInteger(cid) || usedIds.has(cid)) continue;
     const origin = candidateMap.get(cid);
     if (!origin) continue;
+
+    // 晚刊代码层强制单源配额：Solidot 永远 ≤1；常规模式所有源 ≤1；兜底放宽时非 Solidot 允许 ≤2
+    if (slot === "evening") {
+      const cap =
+        origin.sourceId === "solidot" ? 1 : relaxedQuota ? 2 : 1;
+      const used = sourceCount.get(origin.sourceId) ?? 0;
+      if (used >= cap) continue;
+      sourceCount.set(origin.sourceId, used + 1);
+    }
+
     const title = cleanText(raw.title, 80);
-    const summary = cleanText(raw.summary, 220);
+    const summary = cleanText(raw.summary, 240);
     if (!title || !summary) continue;
+
+    const { event_time_type, event_time } = normalizeEventTime(
+      raw.event_time_type,
+      raw.event_time
+    );
+
     usedIds.add(cid);
     hydratedItems.push({
       candidate_id: cid,
       category: cleanText(raw.category || origin.categoryHint, 16) || "精选",
       title,
+      event_time,
+      event_time_type,
+      published_at: origin.publishedAt || "",
+      published_at_short: origin.publishedAtShort || origin.publishedAt || "",
+      raw_published_at: origin.rawPublishedAt || "",
       summary,
       why_it_matters: cleanText(raw.why_it_matters || "", 120),
       topic_tag: cleanText(raw.topic_tag || "", 24),
       url: origin.url,
       url_hash: origin.urlHash,
       source_name: origin.sourceName,
+      source_id: origin.sourceId,
     });
   }
 
@@ -550,15 +909,40 @@ function validateAndHydrate(parsed, candidates) {
     throw new Error(`有效回填条目过少（仅 ${hydratedItems.length} 条）`);
   }
 
+  // 收尾模块规范化（早刊：隐藏连线 / 一个数字；晚刊：今晚聊天引子）
+  let closingType = parsed.closing_type;
+  let closingTitle = cleanText(parsed.closing_title || "", 24);
+  if (slot === "morning") {
+    if (closingType !== "connection" && closingType !== "number") {
+      closingType = closingTitle.includes("数字") ? "number" : "connection";
+    }
+    closingTitle = closingType === "number" ? "📊 一个数字" : "🔗 隐藏连线";
+  } else {
+    closingType = "chat";
+    closingTitle = "今晚聊天引子";
+  }
+  const closingNote = cleanText(parsed.closing_note || "", 260).replace(
+    /^(?:🔗\s*隐藏连线|📊\s*一个数字|隐藏连线|一个数字|今晚聊天引子)\s*[：:]\s*/,
+    ""
+  );
+
   return {
-    headline: cleanText(parsed.headline || "今日反茧房精选简报", 60),
+    headline: cleanText(parsed.headline || "今日精选简报", 60),
     items: hydratedItems.slice(0, 6),
-    closing_title: cleanText(parsed.closing_title || "今日寄语", 24),
-    closing_note: cleanText(parsed.closing_note || "", 260),
+    closing_type: closingType,
+    closing_title: closingTitle,
+    closing_note: closingNote,
   };
 }
 
-async function callDeepSeekEditor(slot, shanghaiNow, candidates, recentTopics) {
+async function callDeepSeekEditor(
+  slot,
+  shanghaiNow,
+  candidates,
+  recentTopics,
+  todayMorningTopics,
+  relaxedQuota
+) {
   if (!DEEPSEEK_API_KEY) {
     throw new Error("缺少环境变量 DEEPSEEK_API_KEY");
   }
@@ -566,7 +950,9 @@ async function callDeepSeekEditor(slot, shanghaiNow, candidates, recentTopics) {
     slot,
     shanghaiNow,
     candidates,
-    recentTopics
+    recentTopics,
+    todayMorningTopics,
+    relaxedQuota
   );
 
   let lastErr;
@@ -600,7 +986,7 @@ async function callDeepSeekEditor(slot, shanghaiNow, candidates, recentTopics) {
       const parsed = JSON.parse(
         content.replace(/^```json\s*/i, "").replace(/```$/i, "").trim()
       );
-      return validateAndHydrate(parsed, candidates);
+      return validateAndHydrate(parsed, candidates, slot, relaxedQuota);
     } catch (err) {
       lastErr = err;
       console.warn(
@@ -611,10 +997,22 @@ async function callDeepSeekEditor(slot, shanghaiNow, candidates, recentTopics) {
   throw lastErr;
 }
 
-// ---------- 微信 HTML 排版 ----------
+// ---------- 时间标签格式化 & 微信 HTML 排版 ----------
+function formatTimeTag(item) {
+  const pubShort = item.published_at_short || item.published_at || "未知";
+  if (item.event_time_type === "exact" && item.event_time) {
+    return `🕒 事件：${item.event_time}｜报道：${pubShort}`;
+  }
+  if (item.event_time_type === "period" && item.event_time) {
+    return `🕒 数据时段：${item.event_time}｜报道：${pubShort}`;
+  }
+  return `🕒 报道：${pubShort}（原文未写具体发生时间）`;
+}
+
 function renderDigestHtml(digest, slot, shanghaiNow) {
   const isMorning = slot === "morning";
-  const badge = isMorning ? "☀️ 早刊 · 看世界" : "🌙 晚刊 · 看人间";
+  const badge = isMorning ? "☀️ 早刊 · 看世界" : "🌙 晚刊 · 饭桌谈资";
+  const closingIcon = slot === "morning" ? "" : "💬 ";
 
   const cardsHtml = digest.items
     .map(
@@ -624,11 +1022,12 @@ function renderDigestHtml(digest, slot, shanghaiNow) {
           <span style="display:inline-block;background:#ffe4e6;color:#f43f5e;font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;">${escapeHtml(item.category)}</span>
           <span style="font-size:11px;color:#a8a29e;margin-left:6px;">0${idx + 1} · ${escapeHtml(item.source_name)}</span>
         </div>
-        <div style="font-size:15px;font-weight:700;color:#292524;line-height:1.45;margin-bottom:6px;">${escapeHtml(item.title)}</div>
+        <div style="font-size:15px;font-weight:700;color:#292524;line-height:1.45;margin-bottom:4px;">${escapeHtml(item.title)}</div>
+        <div style="font-size:11px;color:#a8a29e;line-height:1.4;margin-bottom:8px;">${escapeHtml(formatTimeTag(item))}</div>
         <div style="font-size:13px;color:#44403c;line-height:1.65;margin-bottom:6px;">${escapeHtml(item.summary)}</div>
         ${
           item.why_it_matters
-            ? `<div style="font-size:12px;color:#78716c;background:#fffbf5;border-left:3px solid #fda4af;padding:6px 10px;border-radius:4px;margin-bottom:8px;line-height:1.55;">💡 <b>为什么值得了解：</b>${escapeHtml(item.why_it_matters)}</div>`
+            ? `<div style="font-size:12px;color:#57534e;background:#fffbf5;border-left:3px solid #fda4af;padding:6px 10px;border-radius:4px;margin-bottom:8px;line-height:1.55;">👀 <b>一句看点：</b>${escapeHtml(item.why_it_matters)}</div>`
             : ""
         }
         <div style="font-size:12px;">
@@ -641,7 +1040,7 @@ function renderDigestHtml(digest, slot, shanghaiNow) {
   const closingHtml = digest.closing_note
     ? `
       <div style="background:linear-gradient(135deg,#fff1f2,#fffbf5);border:1px solid #fecdd3;border-radius:12px;padding:14px 16px;margin-top:16px;">
-        <div style="font-size:13px;font-weight:700;color:#f43f5e;margin-bottom:6px;">✨ ${escapeHtml(digest.closing_title)}</div>
+        <div style="font-size:13px;font-weight:700;color:#f43f5e;margin-bottom:6px;">${closingIcon}${escapeHtml(digest.closing_title)}</div>
         <div style="font-size:13px;color:#44403c;line-height:1.7;">${escapeHtml(digest.closing_note)}</div>
       </div>`
     : "";
@@ -665,19 +1064,23 @@ function renderDigestHtml(digest, slot, shanghaiNow) {
 
 function renderDigestPlainText(digest, slot, shanghaiNow) {
   const label = slot === "morning" ? "早刊" : "晚刊";
+  const closingPrefix = slot === "morning" ? "" : "💬 ";
   const lines = [
     `【${label} · ${shanghaiNow.dateStr}】${digest.headline}`,
     "",
   ];
   digest.items.forEach((item, idx) => {
-    lines.push(`${idx + 1}. [${item.category}] ${item.title}（${item.source_name}）`);
+    lines.push(
+      `${idx + 1}. [${item.category}] ${item.title}（${item.source_name}）`
+    );
+    lines.push(`   ${formatTimeTag(item)}`);
     lines.push(`   ${item.summary}`);
-    if (item.why_it_matters) lines.push(`   💡 ${item.why_it_matters}`);
+    if (item.why_it_matters) lines.push(`   👀 一句看点：${item.why_it_matters}`);
     lines.push(`   链接：${item.url}`);
     lines.push("");
   });
   if (digest.closing_note) {
-    lines.push(`✨ ${digest.closing_title}：${digest.closing_note}`);
+    lines.push(`${closingPrefix}${digest.closing_title}：${digest.closing_note}`);
   }
   return lines.join("\n");
 }
@@ -707,6 +1110,54 @@ async function sendPushPlus({ title, content }) {
     throw new Error(`PushPlus API error: ${JSON.stringify(data)}`);
   }
   return data;
+}
+
+// ---------- fetch-only 诊断报告 ----------
+function printFetchDiagnostics(report, candidates, slot) {
+  console.log(`\n--- 噪声过滤拦截示例（${slot}）---`);
+  let totalBlocked = 0;
+  for (const r of report) {
+    if (!r.blocked?.length) continue;
+    totalBlocked += r.blocked.length;
+    console.log(`• ${r.source.name} (${r.source.id}) 拦截 ${r.blocked.length} 条：`);
+    for (const b of r.blocked.slice(0, 3)) {
+      console.log(`    - [${b.blockReason}] ${b.title}`);
+    }
+  }
+  if (totalBlocked === 0) console.log("（无拦截条目）");
+
+  console.log(`\n--- 均衡采样进候选池分布（共 ${candidates.length} 条）---`);
+  const dist = new Map();
+  for (const c of candidates) {
+    dist.set(c.sourceName, (dist.get(c.sourceName) ?? 0) + 1);
+  }
+  for (const [name, cnt] of dist.entries()) {
+    console.log(`• ${name}: ${cnt} 条`);
+  }
+
+  console.log("\n--- 跨时区发布时间转换抽样（原始 RSS -> 北京时间）---");
+  const isCjk = (s) => /[\u4e00-\u9fff]/.test(s);
+  const zhSamples = candidates.filter((c) => isCjk(c.title)).slice(0, 3);
+  const enSamples = candidates.filter((c) => !isCjk(c.title)).slice(0, 3);
+  for (const s of [...zhSamples, ...enSamples]) {
+    console.log(
+      `• [${s.sourceName}] raw="${s.rawPublishedAt}" => Asia/Shanghai="${s.publishedAt}" | ${s.title.slice(0, 42)}`
+    );
+  }
+
+  console.log("\n--- RSS 摘要事件时间线索统计（未抓正文）---");
+  let exact = 0;
+  let period = 0;
+  let unknown = 0;
+  for (const c of candidates) {
+    const res = detectRssEventTimeCue(c);
+    if (res.type === "exact") exact += 1;
+    else if (res.type === "period") period += 1;
+    else unknown += 1;
+  }
+  console.log(
+    `• 可直接看到具体日期/相对时间: ${exact} 条 | 阶段/数据时段: ${period} 条 | 无明确线索(将回退报道时间): ${unknown} 条`
+  );
 }
 
 // ---------- 主流程 ----------
@@ -747,34 +1198,71 @@ async function main() {
   }
 
   // 并行抓取
-  const { report, allItems } = await fetchAllSources(sources, shanghaiNow);
+  let { report, allItems } = await fetchAllSources(sources, slot);
   const okCount = report.filter((r) => r.ok).length;
   console.log(
-    `[Summary] ${slot} 源池：${okCount}/${report.length} 个源成功，共抓取有效条目 ${allItems.length} 条`
+    `[Summary] ${slot} 源池：${okCount}/${report.length} 个源成功，过滤后留用 ${allItems.length} 条`
+  );
+
+  // 第一层去重历史
+  const { recentUrlHashes, recentTopics, todayMorningTopics } = FETCH_ONLY
+    ? { recentUrlHashes: new Set(), recentTopics: [], todayMorningTopics: [] }
+    : await loadRecentHistory(supabase, shanghaiNow);
+
+  let candidates = dedupeAndSample(allItems, recentUrlHashes, [
+    ...recentTopics,
+    ...(slot === "evening" ? todayMorningTopics : []),
+  ]);
+  let relaxedQuota = false;
+
+  // 晚刊不足 6 条的两级兜底：1) 放宽时间窗口到 168h  2) 回退早刊高关注商业/社会源
+  if (slot === "evening" && candidates.length < TARGET_EVENING_MIN) {
+    console.warn(
+      `[Fallback-1] 晚刊去重后仅 ${candidates.length} 条 (<${TARGET_EVENING_MIN})，放宽时间窗口至 ${RELAXED_MAX_AGE_HOURS}h 重抓…`
+    );
+    const relaxedRes = await fetchAllSources(
+      sources,
+      slot,
+      RELAXED_MAX_AGE_HOURS
+    );
+    report = relaxedRes.report;
+    allItems = relaxedRes.allItems;
+    candidates = dedupeAndSample(allItems, recentUrlHashes, [
+      ...recentTopics,
+      ...todayMorningTopics,
+    ]);
+    relaxedQuota = true;
+
+    if (candidates.length < TARGET_EVENING_MIN) {
+      console.warn(
+        `[Fallback-2] 放宽后仍仅 ${candidates.length} 条，启用早刊高关注商业/社会回退源…`
+      );
+      const fallbackSources = MORNING_SOURCES.filter((s) =>
+        EVENING_FALLBACK_SOURCE_IDS.includes(s.id)
+      );
+      const fbRes = await fetchAllSources(fallbackSources, slot);
+      candidates = dedupeAndSample(
+        [...allItems, ...fbRes.allItems],
+        recentUrlHashes,
+        [...recentTopics, ...todayMorningTopics]
+      );
+    }
+  }
+
+  console.log(
+    `[Dedupe] 历史 url_hash=${recentUrlHashes.size} 条，近3天话题=${recentTopics.length} 条，今日早刊=${todayMorningTopics.length} 条，进入筛选候选=${candidates.length} 条${relaxedQuota ? " [已放宽兜底]" : ""}`
   );
 
   if (FETCH_ONLY) {
-    if (allItems.length < MIN_CANDIDATES) {
+    printFetchDiagnostics(report, candidates, slot);
+    if (candidates.length < MIN_CANDIDATES) {
       console.error(
-        `[Error] 有效候选不足（${allItems.length} < ${MIN_CANDIDATES}）`
+        `[Error] 有效候选不足（${candidates.length} < ${MIN_CANDIDATES}）`
       );
       process.exit(1);
     }
     return;
   }
-
-  if (allItems.length < MIN_CANDIDATES) {
-    throw new Error(
-      `有效候选条目不足（仅 ${allItems.length} 条，至少需要 ${MIN_CANDIDATES} 条）`
-    );
-  }
-
-  // 第一层去重
-  const { recentUrlHashes, recentTopics } = await loadRecentHistory(supabase);
-  const candidates = dedupeAndSample(allItems, recentUrlHashes, recentTopics);
-  console.log(
-    `[Dedupe] 历史 url_hash=${recentUrlHashes.size} 条，近3天话题=${recentTopics.length} 条，进入 DeepSeek 筛选候选=${candidates.length} 条`
-  );
 
   if (candidates.length < MIN_CANDIDATES) {
     throw new Error(
@@ -787,7 +1275,9 @@ async function main() {
     slot,
     shanghaiNow,
     candidates,
-    recentTopics
+    recentTopics,
+    todayMorningTopics,
+    relaxedQuota
   );
   const html = renderDigestHtml(digest, slot, shanghaiNow);
   const pushTitle = `${slot === "morning" ? "早刊" : "晚刊"}｜${digest.headline}`;
